@@ -10,11 +10,11 @@
 //! ios-immersive.py).
 
 use std::ffi::{CStr, CString, c_char};
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use objc2::encode::{Encode, Encoding};
-use objc2::rc::{Allocated, Retained};
+use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,9 @@ static SAVED_ROOT_BACKGROUND: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::nu
 /// The speed to play at (an `f32`'s bits). AVPlayer starts playing as soon as its rate is set above zero,
 /// so the speed is kept here and applied when playback starts or, if it is playing, at once.
 static DESIRED_RATE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+
+/// Counts opens and closes, so that an open that was slow to build its item can see it was cancelled meanwhile.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn desired_rate() -> f32 {
     f32::from_bits(DESIRED_RATE.load(Ordering::Acquire))
@@ -304,6 +307,7 @@ unsafe fn make_opaque_again(web_view: *mut AnyObject, root_view: *mut AnyObject)
 /// Takes down the player if there is one: out of the window, stopped, released, the web view opaque
 /// again. Returns where it was, in seconds.
 fn close_on_main() -> f64 {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     let player = PLAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let controller = CONTROLLER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let web_view = WEB_VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -337,18 +341,113 @@ fn close_on_main() -> f64 {
     seconds
 }
 
-/// Puts a player for `url` behind the web view at `frame`, starting at `start` seconds, and plays it.
-fn open_on_main(url: &str, start: f64, frame: &Frame, backdrop: [f64; 3], settings: &Settings) -> Result<(), String> {
-    close_on_main();
+/// A player item on its way from the thread that built it to the main thread, which then owns it.
+struct ItemHandle(*mut AnyObject);
+// SAFETY: it is a retained Objective-C object that nothing else touches until the main thread takes it.
+unsafe impl Send for ItemHandle {}
+impl ItemHandle {
+    fn get(self) -> *mut AnyObject {
+        self.0
+    }
+}
+
+/// An `AVURLAsset` for `url`, autoreleased into the current pool.
+///
+/// SAFETY: call inside an autorelease pool.
+unsafe fn url_asset(url: &str) -> Result<*mut AnyObject, String> {
     let c_url = CString::new(url).map_err(|_| "the address has a stray zero byte".to_string())?;
-    // SAFETY: UIKit/AVFoundation calls on the main thread. The player and the controller are each kept
-    // alive by one reference turned into a raw pointer here and given back in `close_on_main`.
+    // SAFETY: per the contract.
     unsafe {
         let text: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c_url.as_ptr()];
         let address: *mut AnyObject = msg_send![class!(NSURL), URLWithString: text];
         if address.is_null() {
             return Err("the address is not a valid URL".to_string());
         }
+        let options: *mut AnyObject = std::ptr::null_mut();
+        let asset: *mut AnyObject = msg_send![class!(AVURLAsset), URLAssetWithURL: address, options: options];
+        if asset.is_null() {
+            return Err("AVURLAsset could not be created".to_string());
+        }
+        Ok(asset)
+    }
+}
+
+/// Adds the first track of `media` kind (`vide` or `soun`) of `source_asset` to `composition`.
+///
+/// This reads the file's header over the network and waits for it, so it must not run on the main thread.
+///
+/// SAFETY: call inside an autorelease pool; all three must be live.
+unsafe fn add_track(composition: *mut AnyObject, source_asset: *mut AnyObject, media: &CStr, what: &str) -> Result<(), String> {
+    // SAFETY: per the contract.
+    unsafe {
+        let kind: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: media.as_ptr()];
+        let tracks: *mut AnyObject = msg_send![source_asset, tracksWithMediaType: kind];
+        let source: *mut AnyObject = msg_send![tracks, firstObject];
+        if source.is_null() {
+            return Err(format!("the {what} file has no {what} track AVPlayer can read"));
+        }
+        let target: *mut AnyObject = msg_send![composition, addMutableTrackWithMediaType: kind, preferredTrackID: 0_i32];
+        if target.is_null() {
+            return Err(format!("no room for the {what} track"));
+        }
+        let range: CMTimeRange = msg_send![source, timeRange];
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let inserted: Bool = msg_send![
+            target,
+            insertTimeRange: range,
+            ofTrack: source,
+            atTime: cm_time(0.0),
+            error: &mut error as *mut *mut AnyObject
+        ];
+        if !inserted.as_bool() {
+            let description: *mut AnyObject = if error.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![error, localizedDescription]
+            };
+            return Err(format!("the {what} track could not be used: {}", rust_string(description)));
+        }
+        Ok(())
+    }
+}
+
+/// An `AVPlayerItem` for the video at `video_url`, with the sound of `audio_url` joined to it when there is one
+/// (YouTube serves the best video and audio as separate files). Slow: it waits on the network.
+fn build_item(video_url: &str, audio_url: Option<&str>) -> Result<ItemHandle, String> {
+    autoreleasepool(|_| {
+        // SAFETY: inside the pool; the one object kept past it is the item, which this makes with `alloc`
+        // and hands on as a retained pointer.
+        unsafe {
+            let video_asset = url_asset(video_url)?;
+            let item_asset = match audio_url {
+                None => video_asset,
+                Some(audio_url) => {
+                    let audio_asset = url_asset(audio_url)?;
+                    let composition: *mut AnyObject = msg_send![class!(AVMutableComposition), composition];
+                    add_track(composition, video_asset, c"vide", "video")?;
+                    add_track(composition, audio_asset, c"soun", "audio")?;
+                    composition
+                }
+            };
+            let allocated: Allocated<AnyObject> = msg_send![class!(AVPlayerItem), alloc];
+            let created: Option<Retained<AnyObject>> = msg_send![allocated, initWithAsset: item_asset];
+            created
+                .map(|item| ItemHandle(Retained::into_raw(item)))
+                .ok_or_else(|| "AVPlayerItem could not be created".to_string())
+        }
+    })
+}
+
+/// Puts a player for `item` (which this takes over) behind the web view at `frame`, starting at `start`
+/// seconds, and plays it.
+fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64; 3], settings: &Settings) -> Result<(), String> {
+    close_on_main();
+    // The player keeps the item once it has it; this reference is let go of when the function ends, on every path.
+    // SAFETY: `item` is the retained pointer `build_item` made.
+    let item_owner = unsafe { Retained::from_raw(item) };
+    // SAFETY: UIKit/AVFoundation calls on the main thread. The player and the controller are each kept
+    // alive by one reference turned into a raw pointer here and given back in `close_on_main`.
+    unsafe {
         let root = root_view_controller();
         if root.is_null() {
             return Err("no window to show the player in".to_string());
@@ -364,7 +463,8 @@ fn open_on_main(url: &str, start: f64, frame: &Frame, backdrop: [f64; 3], settin
         }
 
         let allocated: Allocated<AnyObject> = msg_send![class!(AVPlayer), alloc];
-        let created: Option<Retained<AnyObject>> = msg_send![allocated, initWithURL: address];
+        let item_ptr = item_owner.as_ref().map_or(std::ptr::null_mut(), |owner| Retained::as_ptr(owner).cast_mut());
+        let created: Option<Retained<AnyObject>> = msg_send![allocated, initWithPlayerItem: item_ptr];
         let Some(player) = created else {
             return Err("AVPlayer could not be created".to_string());
         };
@@ -400,9 +500,8 @@ fn open_on_main(url: &str, start: f64, frame: &Frame, backdrop: [f64; 3], settin
         let _: () = msg_send![controller, didMoveToParentViewController: root];
 
         // Spectral keeps the voice's pitch at any speed, as the page's own video does.
-        let item: *mut AnyObject = msg_send![player, currentItem];
         let spectral: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"Spectral".as_ptr()];
-        let _: () = msg_send![item, setAudioTimePitchAlgorithm: spectral];
+        let _: () = msg_send![item_ptr, setAudioTimePitchAlgorithm: spectral];
 
         DESIRED_RATE.store((settings.rate.clamp(0.25, 4.0) as f32).to_bits(), Ordering::Release);
         let _: () = msg_send![player, setVolume: settings.volume.clamp(0.0, 1.0) as f32];
@@ -588,13 +687,26 @@ fn set_volume_on_main(volume: f64, muted: bool) {
 pub async fn native_player_open(
     app: AppHandle,
     url: String,
+    audio_url: Option<String>,
     start: f64,
     frame: Frame,
     backdrop: [f64; 3],
     settings: Settings,
 ) -> Result<(), String> {
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    // Building the item waits on the network (the files' headers), so it is done off the main thread.
+    let item = tauri::async_runtime::spawn_blocking(move || build_item(&url, audio_url.as_deref()))
+        .await
+        .map_err(|error| error.to_string())??;
+    if GENERATION.load(Ordering::Acquire) != generation {
+        // Closed (or opened again) while it was being built.
+        // SAFETY: the retained pointer `build_item` made, not used anywhere else.
+        drop(unsafe { Retained::from_raw(item.get()) });
+        return Err("cancelled".to_string());
+    }
+    let handle = item;
     on_main_thread(&app, Duration::from_millis(1500), move || {
-        open_on_main(&url, start, &frame, backdrop, &settings)
+        open_on_main(handle.get(), start, &frame, backdrop, &settings)
     })?
 }
 
