@@ -324,7 +324,7 @@ async function maybeStart() {
 
 function labelFor(): string {
   if (!enabled()) return "Native player: off";
-  return active ? `Native player ✓ ${openedQuality}` : "Native player (not used here)";
+  return `Native player ✓ ${openedQuality}`;
 }
 
 function ensureSwitch(): HTMLButtonElement {
@@ -362,7 +362,10 @@ function ensureSwitch(): HTMLButtonElement {
 function refresh() {
   if (!document.body) return;
   const shown = ensureSwitch();
-  shown.style.display = playerVideo() !== null && document.visibilityState === "visible" ? "block" : "none";
+  // Only worth the screen space when it says something: it is on (tap to turn off) or it was turned off (tap
+  // to turn on). When it is on but not used for this video, there is nothing to show.
+  const worthShowing = active || !enabled();
+  shown.style.display = worthShowing && playerVideo() !== null && document.visibilityState === "visible" ? "block" : "none";
   shown.textContent = labelFor();
   void maybeStart();
 }
