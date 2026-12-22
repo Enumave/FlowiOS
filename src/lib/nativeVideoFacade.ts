@@ -87,6 +87,11 @@ export function isNativePlayerActive(): boolean {
   return facade !== null;
 }
 
+/** Whether the native player has loaded the video and can play it. */
+export function isNativePlayerReady(): boolean {
+  return facade?.state?.ready ?? false;
+}
+
 // ---- the real element underneath ------------------------------------------------------------------
 
 function realGet<T>(element: HTMLMediaElement, name: keyof HTMLMediaElement): T {
@@ -488,16 +493,17 @@ export function attachFacade(video: HTMLVideoElement, start: FacadeStart) {
   void poll();
 }
 
-/** Gives the elements back, and says where the video had got to, in seconds. */
-export function detachFacade(): number {
+/** Gives the elements back, and says where the video had got to (seconds) and whether it was playing. */
+export function detachFacade(): { time: number; playing: boolean } {
   const current = facade;
-  if (!current) return 0;
+  if (!current) return { time: 0, playing: false };
   facade = null;
   const time = currentTime(current);
+  const playing = current.intent;
   window.clearInterval(current.timer);
   current.observer?.disconnect();
   restore(current.video, VIDEO_PROPERTIES);
   for (const audio of silencedAudio) restore(audio, AUDIO_PROPERTIES);
   silencedAudio.clear();
-  return time;
+  return { time, playing };
 }
