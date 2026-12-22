@@ -12,6 +12,9 @@ const SHOWN_LINES = 22;
 const BOTTOM_ZONE_PX = 140;
 
 const lines: string[] = [];
+/** The latest lines about the native player, kept at the top where they cannot scroll away. */
+const pinned: string[] = [];
+const MAX_PINNED = 3;
 let box: HTMLPreElement | null = null;
 let pill: HTMLButtonElement | null = null;
 let hidden = false;
@@ -24,13 +27,18 @@ function stamp(): string {
 function render() {
   scheduled = false;
   if (!box) return;
-  box.textContent = lines.slice(-SHOWN_LINES).join("\n");
+  const top = pinned.map((line) => `> ${line}`);
+  box.textContent = [...top, ...(top.length ? ["-"] : []), ...lines.slice(-SHOWN_LINES)].join("\n");
   box.style.display = hidden ? "none" : "block";
 }
 
 export function log(message: string) {
   lines.push(`${stamp()} ${message}`);
   if (lines.length > MAX_LINES) lines.shift();
+  if (message.startsWith("native")) {
+    pinned.push(`${stamp().trim()} ${message}`);
+    if (pinned.length > MAX_PINNED) pinned.shift();
+  }
   if (!scheduled) {
     scheduled = true;
     window.requestAnimationFrame(render);
