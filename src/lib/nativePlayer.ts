@@ -5,7 +5,7 @@ import { usePlayerStore } from "../store/usePlayerStore";
 import { dbg, playerVideo } from "./nativePip";
 import { attachFacade, detachFacade, isNativePlayerReady, snapshotSettings } from "./nativeVideoFacade";
 import { resolveStreamInfo } from "./streamResolution";
-import type { StreamVariant } from "../types/video";
+import type { StreamInfo, StreamVariant } from "../types/video";
 
 /**
  * The native player (src-tauri/src/ios_player.rs). When a video opens, its picture is drawn by a native
@@ -13,9 +13,10 @@ import type { StreamVariant } from "../types/video";
  * app floats the video by itself, as a web `<video>` cannot. The page's own controls, gestures and subtitles
  * stay on top and drive it through a stand-in for the `<video>` element (nativeVideoFacade.ts).
  *
- * It starts by itself for every video it can play (a muxed H.264 stream; AVPlayer cannot read VP9 or AV1
- * from YouTube's WebM). For any other video, or if the native player does not start or fails, the page's
- * own player carries on as before, and the web Picture in Picture path in nativePip.ts applies.
+ * It starts by itself for every video it can play: an H.264 MP4 (AVPlayer cannot read VP9 or AV1 from
+ * YouTube's WebM), on its own if it carries sound, otherwise joined to the AAC audio file. For any other
+ * video, or if the native player does not start or fails, the page's own player carries on as before, and
+ * the web Picture in Picture path in nativePip.ts applies.
  *
  * A small switch, bottom right while a video is open, turns it off and on (kept across launches).
  */
@@ -39,6 +40,8 @@ const START_TIMEOUT_MS = 9000;
 /** An element this much of the player's box, painting a solid background or an image, hides the picture. */
 const COVER_AREA = 0.85;
 const COVER_SCAN_FRAMES = 30;
+/** How long the native side has to build its player from the two files before giving up. */
+const OPEN_TIMEOUT_MS = 15000;
 
 type Frame = { x: number; y: number; width: number; height: number; radius: number };
 type CloseReason = "user" | "video-changed" | "failed" | "gone";
@@ -84,19 +87,44 @@ function currentVideoId(): string | null {
   return usePlayerStore.getState().currentVideo?.id ?? null;
 }
 
-/** A muxed (video and audio in one file) H.264 MP4, the tallest there is. */
-function pickNativeVariant(variants: StreamVariant[]): StreamVariant | null {
-  const playable = variants.filter(
-    (variant) =>
-      variant.isPlayable &&
-      variant.hasAudio &&
-      !variant.isVideoOnly &&
-      !!variant.localUrl &&
-      /mp4/i.test(variant.mimeType ?? "") &&
-      /avc1/i.test(variant.mimeType ?? ""),
+type NativeSource = { url: string; audioUrl: string | null; label: string };
+
+/** The tallest video that is not taller than this: what AVPlayer decodes in hardware on every device. */
+const MAX_NATIVE_HEIGHT = 1080;
+
+function isH264Mp4(variant: StreamVariant): boolean {
+  return (
+    variant.isPlayable && !!variant.localUrl && /mp4/i.test(variant.mimeType ?? "") && /avc1/i.test(variant.mimeType ?? "")
   );
-  playable.sort((a, b) => (b.height ?? 0) - (a.height ?? 0));
-  return playable[0] ?? null;
+}
+
+/**
+ * What the native player can play: a muxed H.264 MP4 (video and sound in one file) if there is one, or else
+ * the tallest H.264 MP4 video-only stream together with the best AAC audio file, which the native side
+ * joins. YouTube serves most videos the second way.
+ */
+function pickNativeSource(info: StreamInfo): NativeSource | null {
+  const variants = info.variants ?? [];
+  const byHeight = (a: StreamVariant, b: StreamVariant) =>
+    (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0) || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+
+  const muxed = variants.filter((variant) => isH264Mp4(variant) && variant.hasAudio && !variant.isVideoOnly).sort(byHeight)[0];
+  if (muxed) return { url: muxed.localUrl, audioUrl: null, label: muxed.qualityLabel };
+
+  const video = variants
+    .filter((variant) => isH264Mp4(variant) && !variant.hasAudio && (variant.height ?? 0) <= MAX_NATIVE_HEIGHT)
+    .sort(byHeight)[0];
+  const audio = (info.audioTracks ?? [])
+    .filter(
+      (track) =>
+        track.available &&
+        !!track.localUrl &&
+        !/webm|opus/i.test(track.mimeType ?? "") &&
+        (!track.mimeType || /mp4a|mp4/i.test(track.mimeType)),
+    )
+    .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
+  if (video && audio) return { url: video.localUrl, audioUrl: audio.localUrl, label: `${video.qualityLabel} + audio` };
+  return null;
 }
 
 function describeVariants(variants: StreamVariant[]): string {
@@ -243,9 +271,12 @@ function toast(message: string) {
 async function openNative(videoId: string): Promise<boolean> {
   const info = await resolveStreamInfo(videoId);
   if (currentVideoId() !== videoId) return false;
-  const variant = pickNativeVariant(info.variants ?? []);
-  if (!variant) {
-    dbg(`native: no muxed H.264 stream, web player stays. Streams: ${describeVariants(info.variants ?? [])}`);
+  const source = pickNativeSource(info);
+  if (!source) {
+    dbg(
+      `native: no H.264 MP4 with AAC audio, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
+        ` | audio: ${(info.audioTracks ?? []).map((track) => track.mimeType ?? "?").join(", ") || "none"}`,
+    );
     return false;
   }
   const video = playerVideo();
@@ -258,7 +289,22 @@ async function openNative(videoId: string): Promise<boolean> {
   const start = Number.isFinite(video.currentTime) ? video.currentTime : 0;
   const backdrop = pageBackdrop();
   const settings = snapshotSettings(video);
-  await invoke("native_player_open", { url: variant.localUrl, start, frame, backdrop, settings });
+  // Joining the video to its audio reads both files' headers first; do not wait for ever.
+  let timer = 0;
+  try {
+    await Promise.race([
+      invoke("native_player_open", { url: source.url, audioUrl: source.audioUrl, start, frame, backdrop, settings }),
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error("the native player took too long to load the video")), OPEN_TIMEOUT_MS);
+      }),
+    ]);
+  } catch (error) {
+    // Makes a late finish of the open stand down.
+    void invoke("native_player_close").catch(() => {});
+    throw error;
+  } finally {
+    window.clearTimeout(timer);
+  }
   if (currentVideoId() !== videoId) {
     await invoke("native_player_close").catch(() => {});
     return false;
@@ -277,12 +323,12 @@ async function openNative(videoId: string): Promise<boolean> {
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
-  openedQuality = variant.qualityLabel;
+  openedQuality = source.label;
   lastFrameKey = "";
   missingFrames = 0;
   frameCount = 0;
   applyHole(true);
-  dbg(`native: open ${variant.qualityLabel} autoplay=${settings.autoplay} start=${start.toFixed(1)}s`);
+  dbg(`native: open ${source.label} autoplay=${settings.autoplay} start=${start.toFixed(1)}s`);
   window.requestAnimationFrame(track);
   return true;
 }
