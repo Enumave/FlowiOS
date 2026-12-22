@@ -2,22 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
 import { usePlayerStore } from "../store/usePlayerStore";
-import { playerVideo } from "./nativePip";
-import { attachFacade, detachFacade, snapshotSettings } from "./nativeVideoFacade";
+import { dbg, playerVideo } from "./nativePip";
+import { attachFacade, detachFacade, isNativePlayerReady, snapshotSettings } from "./nativeVideoFacade";
 import { resolveStreamInfo } from "./streamResolution";
 import type { StreamVariant } from "../types/video";
 
 /**
- * The native player (src-tauri/src/ios_player.rs): the picture of the current video is drawn by a native
- * AVPlayer BEHIND the web view, which is made see-through where the player is, so that a swipe up out of
- * the app floats the video by itself, as a web `<video>` cannot. The page's own controls, gestures and
- * subtitles stay on top and drive it through a stand-in for the `<video>` element (nativeVideoFacade.ts).
+ * The native player (src-tauri/src/ios_player.rs). When a video opens, its picture is drawn by a native
+ * AVPlayer BEHIND the web view, which is made see-through where the player is, so that a swipe up out of the
+ * app floats the video by itself, as a web `<video>` cannot. The page's own controls, gestures and subtitles
+ * stay on top and drive it through a stand-in for the `<video>` element (nativeVideoFacade.ts).
  *
- * For now a small button, bottom right while a video is open, starts and stops it. To drop it, remove the
- * `import "./nativePlayer";` line from nativePip.ts.
+ * It starts by itself for every video it can play (a muxed H.264 stream; AVPlayer cannot read VP9 or AV1
+ * from YouTube's WebM). For any other video, or if the native player does not start or fails, the page's
+ * own player carries on as before, and the web Picture in Picture path in nativePip.ts applies.
  *
- * Only a muxed H.264 stream plays (AVPlayer cannot read VP9 or AV1 from YouTube's WebM, and the separate
- * audio of an adaptive stream would need a composition, which comes later).
+ * A small switch, bottom right while a video is open, turns it off and on (kept across launches).
  */
 const ON_IOS = (() => {
   try {
@@ -27,22 +27,50 @@ const ON_IOS = (() => {
   }
 })();
 
-const BUTTON_ID = "flow-native-player-spike";
+const SWITCH_ID = "flow-native-player-switch";
 const STYLE_ID = "flow-native-player-hole";
 const HOLE_ATTR = "data-flow-native-hole";
-const IDLE_LABEL = "Native player (test)";
+const COVER_ATTR = "data-flow-native-cover";
+const SETTING_KEY = "flow.nativePlayer";
 /** Frames the player may be missing from the page before the native one is closed (about 0.7 s). */
 const MISSING_FRAMES = 40;
+/** How long the native player has to load the video before the page's own player takes over again. */
+const START_TIMEOUT_MS = 9000;
+/** An element this much of the player's box, painting a solid background or an image, hides the picture. */
+const COVER_AREA = 0.85;
+const COVER_SCAN_FRAMES = 30;
 
 type Frame = { x: number; y: number; width: number; height: number; radius: number };
+type CloseReason = "user" | "video-changed" | "failed" | "gone";
 
 let active = false;
 let busy = false;
-let button: HTMLButtonElement | null = null;
+let switchButton: HTMLButtonElement | null = null;
 let openedVideoId: string | null = null;
+let openedAt = 0;
+let openedQuality = "";
 let lastFrameKey = "";
 let missingFrames = 0;
 let frameCount = 0;
+let lastCoverReport = "";
+/** Videos the native player has already been tried on this launch: a failure is not retried in a loop. */
+const attempted = new Set<string>();
+
+function enabled(): boolean {
+  try {
+    return localStorage.getItem(SETTING_KEY) !== "off";
+  } catch {
+    return true;
+  }
+}
+
+function setEnabled(on: boolean) {
+  try {
+    localStorage.setItem(SETTING_KEY, on ? "on" : "off");
+  } catch {
+    // Not kept this time.
+  }
+}
 
 function playerRoot(): HTMLElement | null {
   return document.getElementById("flow-player-root");
@@ -52,8 +80,8 @@ function playerContent(): HTMLElement | null {
   return playerRoot()?.querySelector<HTMLElement>("[data-player-content]") ?? null;
 }
 
-function toastError(message: string) {
-  useUiStore.getState().showToast({ variant: "error", message, durationMs: 15000 });
+function currentVideoId(): string | null {
+  return usePlayerStore.getState().currentVideo?.id ?? null;
 }
 
 /** A muxed (video and audio in one file) H.264 MP4, the tallest there is. */
@@ -82,12 +110,19 @@ function isClear(color: string): boolean {
   return color === "transparent" || /^rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\)$/.test(color);
 }
 
+/** The opacity of a CSS colour, 0 to 1. */
+function alphaOf(color: string): number {
+  if (isClear(color)) return 0;
+  const match = /rgba\(\s*\d+,\s*\d+,\s*\d+,\s*([\d.]+)\s*\)/.exec(color);
+  return match ? Number(match[1]) : 1;
+}
+
 /** The page's own background as red, green, blue from 0 to 1, for what shows around the hole. */
 function pageBackdrop(): [number, number, number] {
   for (const element of [document.body, document.documentElement]) {
     const color = getComputedStyle(element).backgroundColor;
     const match = /rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/.exec(color);
-    if (match && !isClear(color)) return [Number(match[1]) / 255, Number(match[2]) / 255, Number(match[3]) / 255];
+    if (match && alphaOf(color) > 0.5) return [Number(match[1]) / 255, Number(match[2]) / 255, Number(match[3]) / 255];
   }
   return [0, 0, 0];
 }
@@ -102,47 +137,89 @@ function currentFrame(): Frame | null {
   return { x: rect.left, y: rect.top, width: rect.width, height: rect.height, radius };
 }
 
+function describe(element: Element): string {
+  const classes = typeof element.className === "string" ? element.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
+  return `${element.tagName.toLowerCase()}${classes ? `.${classes}` : ""}`;
+}
+
 /**
- * Makes a hole in the page where the player is: the player's own box, and every element around it that
- * paints a background, stop painting one, so that the native picture behind the web view shows through.
- * Run again now and then, because React can swap these elements.
+ * Makes a hole in the page where the player is, so that the native picture behind the web view shows
+ * through: the player's own box, every element around it that paints a background, and anything inside the
+ * box that covers it with a solid colour or an image (a poster, a frame-hold canvas, a loading backdrop).
+ * Gradients stay: they are the darkening behind the controls. Run again now and then, because React can
+ * swap these elements.
  */
-function applyHole() {
+function applyHole(scanInside: boolean) {
   if (!document.getElementById(STYLE_ID)) {
     const style = document.createElement("style");
     style.id = STYLE_ID;
     style.textContent =
       `[${HOLE_ATTR}]{background:transparent !important;background-image:none !important}` +
+      `[${COVER_ATTR}]{opacity:0 !important}` +
       "#flow-player-root video{opacity:0 !important}";
     document.head.appendChild(style);
   }
+  const root = playerRoot();
   const content = playerContent();
   content?.setAttribute(HOLE_ATTR, "");
-  for (let element: HTMLElement | null = playerRoot(); element; element = element.parentElement) {
+  for (let element: HTMLElement | null = root; element; element = element.parentElement) {
     const style = getComputedStyle(element);
-    if (style.backgroundImage !== "none" || !isClear(style.backgroundColor)) element.setAttribute(HOLE_ATTR, "");
+    if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) element.setAttribute(HOLE_ATTR, "");
+  }
+  if (!scanInside || !content) return;
+  const box = content.getBoundingClientRect();
+  const boxArea = box.width * box.height;
+  const found: string[] = [];
+  for (const element of content.querySelectorAll<HTMLElement>("*")) {
+    if (element instanceof HTMLVideoElement || element.id === SWITCH_ID) continue;
+    const rect = element.getBoundingClientRect();
+    if (rect.width * rect.height < boxArea * COVER_AREA) continue;
+    if (element instanceof HTMLImageElement || element instanceof HTMLCanvasElement) {
+      element.setAttribute(COVER_ATTR, "");
+      found.push(`hide ${describe(element)}`);
+      continue;
+    }
+    const style = getComputedStyle(element);
+    if (alphaOf(style.backgroundColor) >= COVER_AREA || style.backgroundImage.includes("url(")) {
+      element.setAttribute(HOLE_ATTR, "");
+      found.push(`clear ${describe(element)}`);
+    }
+  }
+  const report = found.join(", ");
+  if (report !== lastCoverReport) {
+    lastCoverReport = report;
+    dbg(`native hole: ${report || "nothing inside the player covers it"}`);
   }
 }
 
 function removeHole() {
   document.getElementById(STYLE_ID)?.remove();
-  for (const element of document.querySelectorAll(`[${HOLE_ATTR}]`)) element.removeAttribute(HOLE_ATTR);
+  for (const element of document.querySelectorAll(`[${HOLE_ATTR}], [${COVER_ATTR}]`)) {
+    element.removeAttribute(HOLE_ATTR);
+    element.removeAttribute(COVER_ATTR);
+  }
+  lastCoverReport = "";
 }
 
 /** Keeps the native picture where the page's player is, and closes it when the page's player goes. */
 function track() {
   if (!active) return;
   frameCount += 1;
-  const videoId = usePlayerStore.getState().currentVideo?.id ?? null;
-  const frame = currentFrame();
-  if (videoId !== openedVideoId) {
-    void closeNative();
+  if (currentVideoId() !== openedVideoId) {
+    void closeNative("video-changed");
     return;
   }
+  if (!isNativePlayerReady() && performance.now() - openedAt > START_TIMEOUT_MS) {
+    dbg("native: did not load in time, back to the web player");
+    toast("Native player did not start; using the normal player.");
+    void closeNative("failed");
+    return;
+  }
+  const frame = currentFrame();
   if (!frame) {
     missingFrames += 1;
     if (missingFrames > MISSING_FRAMES) {
-      void closeNative();
+      void closeNative("gone");
       return;
     }
   } else {
@@ -152,130 +229,144 @@ function track() {
       lastFrameKey = key;
       void invoke("native_player_set_frame", { frame }).catch(() => {});
     }
-    if (frameCount % 15 === 0) applyHole();
+    if (frameCount % COVER_SCAN_FRAMES === 0) applyHole(true);
+    else if (frameCount % 10 === 0) applyHole(false);
   }
   window.requestAnimationFrame(track);
 }
 
-async function openNative() {
-  const videoId = usePlayerStore.getState().currentVideo?.id;
-  if (!videoId) {
-    toastError("Native player: no video is open.");
-    return;
-  }
-  const frame = currentFrame();
-  if (!frame) {
-    toastError("Native player: the player is not on screen.");
-    return;
-  }
+function toast(message: string) {
+  useUiStore.getState().showToast({ variant: "error", message, durationMs: 6000 });
+}
+
+/** Starts the native player for the video that is open, if it can play it. Says why in the log if not. */
+async function openNative(videoId: string): Promise<boolean> {
   const info = await resolveStreamInfo(videoId);
+  if (currentVideoId() !== videoId) return false;
   const variant = pickNativeVariant(info.variants ?? []);
   if (!variant) {
-    toastError(`Native player: no muxed H.264 stream. Streams: ${describeVariants(info.variants ?? [])}`);
-    return;
+    dbg(`native: no muxed H.264 stream, web player stays. Streams: ${describeVariants(info.variants ?? [])}`);
+    return false;
   }
   const video = playerVideo();
-  if (!video) {
-    toastError("Native player: the page's video was not found.");
-    return;
+  const frame = currentFrame();
+  if (!video || !frame) {
+    dbg("native: the player is not on the page yet");
+    attempted.delete(videoId);
+    return false;
   }
   const start = Number.isFinite(video.currentTime) ? video.currentTime : 0;
   const backdrop = pageBackdrop();
   const settings = snapshotSettings(video);
   await invoke("native_player_open", { url: variant.localUrl, start, frame, backdrop, settings });
+  if (currentVideoId() !== videoId) {
+    await invoke("native_player_close").catch(() => {});
+    return false;
+  }
   // From here the page's video and audio elements answer for the native player, and the real ones are kept still.
   attachFacade(video, {
     time: start,
     ...settings,
     onFailed: (message) => {
-      toastError(`Native player: ${message}`);
-      void closeNative();
+      dbg(`native: failed: ${message}`);
+      toast(`Native player failed (${message}); using the normal player.`);
+      void closeNative("failed");
     },
-    onGone: () => void closeNative(),
+    onGone: () => void closeNative("gone"),
   });
   active = true;
   openedVideoId = videoId;
+  openedAt = performance.now();
+  openedQuality = variant.qualityLabel;
   lastFrameKey = "";
   missingFrames = 0;
-  applyHole();
-  setLabel(`Native ${variant.qualityLabel}: starting`);
+  frameCount = 0;
+  applyHole(true);
+  dbg(`native: open ${variant.qualityLabel} autoplay=${settings.autoplay} start=${start.toFixed(1)}s`);
   window.requestAnimationFrame(track);
+  return true;
 }
 
-async function closeNative() {
+async function closeNative(reason: CloseReason) {
   if (!active) return;
   active = false;
   removeHole();
   openedVideoId = null;
-  const lastSeen = detachFacade();
-  const closedAt = await invoke<number>("native_player_close");
-  const seconds = closedAt > 0 ? closedAt : lastSeen;
+  const last = detachFacade();
+  const closedAt = await invoke<number>("native_player_close").catch(() => 0);
+  dbg(`native: closed (${reason}) at ${(closedAt || last.time).toFixed(1)}s`);
   const video = playerVideo();
-  // Leave the page's video where the native one stopped, paused: the person decides when to go on.
-  if (video && Number.isFinite(seconds) && seconds > 0) video.currentTime = seconds;
-  setLabel(IDLE_LABEL);
+  // A different video has its own element state; leave it alone.
+  if (!video || reason === "video-changed") return;
+  const seconds = closedAt > 0 ? closedAt : last.time;
+  if (Number.isFinite(seconds) && seconds > 0) video.currentTime = seconds;
+  // Carry on in the page's own player if it was playing.
+  if (last.playing) void video.play().catch(() => {});
 }
 
-function setLabel(text: string) {
-  if (button) button.textContent = active ? `${text}  (tap to close)` : text;
+/** Starts the native player for the open video when it is wanted and can be. */
+async function maybeStart() {
+  if (active || busy || !enabled() || document.visibilityState !== "visible") return;
+  const videoId = currentVideoId();
+  if (!videoId || attempted.has(videoId)) return;
+  if (!playerVideo() || !currentFrame()) return;
+  busy = true;
+  attempted.add(videoId);
+  try {
+    await openNative(videoId);
+  } catch (error) {
+    dbg(`native: could not start: ${String(error)}`);
+    if (active) void closeNative("failed");
+  } finally {
+    busy = false;
+  }
 }
 
-function ensureButton(): HTMLButtonElement {
-  if (button?.isConnected) return button;
+function labelFor(): string {
+  if (!enabled()) return "Native player: off";
+  return active ? `Native player ✓ ${openedQuality}` : "Native player (not used here)";
+}
+
+function ensureSwitch(): HTMLButtonElement {
+  if (switchButton?.isConnected) return switchButton;
   const created = document.createElement("button");
-  created.id = BUTTON_ID;
+  created.id = SWITCH_ID;
   created.type = "button";
-  created.textContent = IDLE_LABEL;
   Object.assign(created.style, {
     position: "fixed",
     right: "8px",
     bottom: "calc(env(safe-area-inset-bottom, 0px) + 84px)",
     zIndex: "2147483000",
     maxWidth: "70vw",
-    padding: "8px 12px",
-    borderRadius: "16px",
-    border: "1px solid rgba(255,255,255,0.35)",
-    background: "rgba(0,0,0,0.78)",
+    padding: "6px 10px",
+    borderRadius: "14px",
+    border: "1px solid rgba(255,255,255,0.3)",
+    background: "rgba(0,0,0,0.72)",
     color: "#fff",
-    font: "12px/1.3 -apple-system, system-ui, sans-serif",
-    textAlign: "left",
+    font: "11px/1.3 -apple-system, system-ui, sans-serif",
     display: "none",
   } satisfies Partial<CSSStyleDeclaration>);
   created.addEventListener("click", () => {
-    if (busy) return;
-    busy = true;
-    (active ? closeNative() : openNative())
-      .catch((error) => toastError(`Native player: ${String(error)}`))
-      .finally(() => {
-        busy = false;
-      });
+    const turnOn = !enabled();
+    setEnabled(turnOn);
+    const videoId = currentVideoId();
+    if (turnOn && videoId) attempted.delete(videoId);
+    if (!turnOn && active) void closeNative("user");
+    created.textContent = labelFor();
   });
   document.body.appendChild(created);
-  button = created;
+  switchButton = created;
   return created;
 }
 
-async function refresh() {
+function refresh() {
   if (!document.body) return;
-  const shown = ensureButton();
-  const wanted = active || (document.visibilityState === "visible" && playerVideo() !== null);
-  shown.style.display = wanted ? "block" : "none";
-  if (!active || busy) return;
-  try {
-    const line = await invoke<string>("native_player_status");
-    if (line === "closed") {
-      // The native side lost it (taken down by something else): back to idle.
-      void closeNative();
-    } else {
-      setLabel(`Native: ${line}`);
-    }
-  } catch {
-    // Try again on the next tick.
-  }
+  const shown = ensureSwitch();
+  shown.style.display = playerVideo() !== null && document.visibilityState === "visible" ? "block" : "none";
+  shown.textContent = labelFor();
+  void maybeStart();
 }
 
 if (ON_IOS) {
-  window.setInterval(() => {
-    void refresh();
-  }, 1000);
+  window.setInterval(refresh, 800);
 }
