@@ -26,8 +26,7 @@ def replace(rel, old, new):
 replace(
     "src-tauri/src/lib.rs",
     "#[cfg(mobile)]\nmod mobile_compat;\n",
-    '#[cfg(mobile)]\nmod mobile_compat;\n#[cfg(target_os = "ios")]\nmod ios_chrome;\n'
-    '#[cfg(target_os = "ios")]\nmod ios_player;\n',
+    '#[cfg(mobile)]\nmod mobile_compat;\n#[cfg(target_os = "ios")]\nmod ios_chrome;\n',
 )
 replace(
     "src-tauri/src/lib.rs",
@@ -39,18 +38,7 @@ replace(
     "            ios_chrome::set_screen_brightness,\n"
     "            ios_chrome::set_system_volume,\n"
     "            ios_chrome::configure_audio_session,\n"
-    "            ios_chrome::register_auto_pip,\n"
-    "            ios_chrome::set_pip_swipe_armed,\n"
-    "            ios_player::native_player_open,\n"
-    "            ios_player::native_player_set_frame,\n"
-    "            ios_player::native_player_state,\n"
-    "            ios_player::native_player_play,\n"
-    "            ios_player::native_player_pause,\n"
-    "            ios_player::native_player_seek,\n"
-    "            ios_player::native_player_set_rate,\n"
-    "            ios_player::native_player_set_volume,\n"
-    "            ios_player::native_player_close,\n"
-    "            ios_player::native_player_status,\n",
+    "            ios_chrome::register_auto_pip,\n",
 )
 replace(
     "src-tauri/Cargo.toml",
