@@ -3,6 +3,9 @@ import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
 // TEMPORARY (see pipDebug.ts): remove this line and the file to drop the on-screen log.
 import "./pipDebug";
+// The native AVPlayer, which floats by itself when the app is left (see nativePlayer.ts).
+import "./nativePlayer";
+import { isNativePlayerActive } from "./nativeVideoFacade";
 
 /** Writes to the temporary on-screen log, if it is there. */
 export function dbg(message: string) {
@@ -93,6 +96,8 @@ export type NativePipResult = { ok: true; action: "entered" | "exited" } | { ok:
  * it says why, so the caller can show that rather than doing nothing.
  */
 export function toggleNativePip(video: HTMLVideoElement): NativePipResult {
+  // The native player floats by itself when the app is left; the page's video is only a stand-in then.
+  if (isNativePlayerActive()) return { ok: false, reason: "The video floats by itself when you leave the app." };
   if (!nativePipAvailable()) return { ok: false, reason: `no presentation-mode API (${nativePipDiagnosis(video)})` };
   const target = video as PresentationVideo;
   try {
@@ -175,7 +180,9 @@ const LEAVE_MAX_RETRIES = 3;
 const LEAVE_REASK_AT_MS = [150, 450, 900];
 
 function autoPipOnLeave() {
-  dbg("LIFECYCLE willResignActive -> autoPipOnLeave");
+  dbg(`LIFECYCLE willResignActive -> autoPipOnLeave native=${isNativePlayerActive()}`);
+  // The native player is what floats then; asking the stand-in video as well would fight it.
+  if (isNativePlayerActive()) return;
   resigning = true;
   exitWhenActive = false;
   const video = playerVideo();
