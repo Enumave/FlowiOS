@@ -2,8 +2,17 @@ import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
 import { usePlayerStore } from "../store/usePlayerStore";
+import { getSettingValue } from "../store/useAppSettingsStore";
 import { dbg, playerVideo } from "./nativePip";
-import { attachFacade, detachFacade, isNativePlayerReady, snapshotSettings } from "./nativeVideoFacade";
+import { pickNativeSource, type NativeSource } from "./nativeSource";
+import {
+  attachFacade,
+  detachFacade,
+  isNativePlayerFloating,
+  isNativePlayerReady,
+  snapshotSettings,
+} from "./nativeVideoFacade";
+import { SETTINGS } from "./settings/schema";
 import { resolveStreamInfo } from "./streamResolution";
 import type { StreamInfo, StreamVariant } from "../types/video";
 
@@ -17,6 +26,9 @@ import type { StreamInfo, StreamVariant } from "../types/video";
  * YouTube's WebM), on its own if it carries sound, otherwise joined to the AAC audio file. For any other
  * video, or if the native player does not start or fails, the page's own player carries on as before, and
  * the web Picture in Picture path in nativePip.ts applies.
+ *
+ * The in-app mini player floats over other pages, which would hide a picture behind the web view, so there the
+ * native picture goes in front of it instead, with openings where the mini player's buttons are.
  *
  * A small switch, bottom right while a video is open, turns it off and on (kept across launches).
  */
@@ -40,11 +52,20 @@ const START_TIMEOUT_MS = 9000;
 /** An element this much of the player's box, painting a solid background or an image, hides the picture. */
 const COVER_AREA = 0.85;
 const COVER_SCAN_FRAMES = 30;
+/** How often to look whether something in the page (a dialog, a menu) lies over the mini player. */
+const OVERLAY_SCAN_FRAMES = 6;
 /** How long the native side has to build its player from the two files before giving up. */
 const OPEN_TIMEOUT_MS = 15000;
 
-type Frame = { x: number; y: number; width: number; height: number; radius: number };
-type CloseReason = "user" | "video-changed" | "failed" | "gone";
+type Box = { x: number; y: number; width: number; height: number };
+type Frame = Box & {
+  radius: number;
+  /** In front of the web view rather than behind it. */
+  onTop: boolean;
+  /** Round openings in a picture that is in front, from its top left. */
+  cutouts: Box[];
+};
+type CloseReason = "audio-changed" | "user" | "video-changed" | "failed" | "gone";
 
 let active = false;
 let busy = false;
@@ -52,6 +73,9 @@ let switchButton: HTMLButtonElement | null = null;
 let openedVideoId: string | null = null;
 let openedAt = 0;
 let openedQuality = "";
+let openedInfo: StreamInfo | null = null;
+let openedAudioUrl: string | null = null;
+let miniCovered = false;
 let lastFrameKey = "";
 let missingFrames = 0;
 let frameCount = 0;
@@ -87,44 +111,19 @@ function currentVideoId(): string | null {
   return usePlayerStore.getState().currentVideo?.id ?? null;
 }
 
-type NativeSource = { url: string; audioUrl: string | null; label: string };
-
-/** The tallest video that is not taller than this: what AVPlayer decodes in hardware on every device. */
-const MAX_NATIVE_HEIGHT = 1080;
-
-function isH264Mp4(variant: StreamVariant): boolean {
-  return (
-    variant.isPlayable && !!variant.localUrl && /mp4/i.test(variant.mimeType ?? "") && /avc1/i.test(variant.mimeType ?? "")
-  );
+/** The address of the sound the page's player has picked, when it plays sound from a file of its own. */
+function menuAudioUrl(): string | null {
+  return playerRoot()?.querySelector("audio")?.getAttribute("src") ?? null;
 }
 
-/**
- * What the native player can play: a muxed H.264 MP4 (video and sound in one file) if there is one, or else
- * the tallest H.264 MP4 video-only stream together with the best AAC audio file, which the native side
- * joins. YouTube serves most videos the second way.
- */
-function pickNativeSource(info: StreamInfo): NativeSource | null {
-  const variants = info.variants ?? [];
-  const byHeight = (a: StreamVariant, b: StreamVariant) =>
-    (b.height ?? 0) - (a.height ?? 0) || (b.fps ?? 0) - (a.fps ?? 0) || (b.bitrate ?? 0) - (a.bitrate ?? 0);
+function pickSource(info: StreamInfo): NativeSource | null {
+  return pickNativeSource(info, getSettingValue(SETTINGS.PREFERRED_AUDIO_LANGUAGE) || "original", menuAudioUrl());
+}
 
-  const muxed = variants.filter((variant) => isH264Mp4(variant) && variant.hasAudio && !variant.isVideoOnly).sort(byHeight)[0];
-  if (muxed) return { url: muxed.localUrl, audioUrl: null, label: muxed.qualityLabel };
-
-  const video = variants
-    .filter((variant) => isH264Mp4(variant) && !variant.hasAudio && (variant.height ?? 0) <= MAX_NATIVE_HEIGHT)
-    .sort(byHeight)[0];
-  const audio = (info.audioTracks ?? [])
-    .filter(
-      (track) =>
-        track.available &&
-        !!track.localUrl &&
-        !/webm|opus/i.test(track.mimeType ?? "") &&
-        (!track.mimeType || /mp4a|mp4/i.test(track.mimeType)),
-    )
-    .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0];
-  if (video && audio) return { url: video.localUrl, audioUrl: audio.localUrl, label: `${video.qualityLabel} + audio` };
-  return null;
+/** Whether the player is the small floating one inside the app, over other pages. */
+function isMini(): boolean {
+  const { videoPlayerMode, isVideoFullscreen } = usePlayerStore.getState();
+  return videoPlayerMode === "pip" && !isVideoFullscreen;
 }
 
 function describeVariants(variants: StreamVariant[]): string {
@@ -161,8 +160,28 @@ function currentFrame(): Frame | null {
   if (!content) return null;
   const rect = content.getBoundingClientRect();
   if (rect.width < 1 || rect.height < 1) return null;
-  const radius = Number.parseFloat(getComputedStyle(content).borderTopLeftRadius) || 0;
-  return { x: rect.left, y: rect.top, width: rect.width, height: rect.height, radius };
+  const box = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+  if (!isMini() || miniCovered) return { ...box, radius: cornerRadius(content), onTop: false, cutouts: [] };
+  const outer = content.closest("[data-flow-player-frame]");
+  const cutouts = [...content.querySelectorAll("[data-mini-controls] button")].map((button) => {
+    const at = button.getBoundingClientRect();
+    return { x: at.left - rect.left, y: at.top - rect.top, width: at.width, height: at.height };
+  });
+  return { ...box, radius: Math.max(cornerRadius(content), outer ? cornerRadius(outer) : 0), onTop: true, cutouts };
+}
+
+function cornerRadius(element: Element): number {
+  return Number.parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0;
+}
+
+/** Whether something else in the page lies over the middle of the player. */
+function isCoveredByPage(): boolean {
+  const content = playerContent();
+  const frame = content?.closest("[data-flow-player-frame]");
+  if (!content || !frame) return false;
+  const rect = content.getBoundingClientRect();
+  const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+  return top !== null && !frame.contains(top);
 }
 
 function describe(element: Element): string {
@@ -189,12 +208,18 @@ function applyHole(scanInside: boolean) {
   }
   const root = playerRoot();
   const content = playerContent();
+  if (isMini()) {
+    // Nothing to see through to: behind the mini player is another page, and its own box stays black.
+    for (const element of document.querySelectorAll(`[${HOLE_ATTR}]`)) element.removeAttribute(HOLE_ATTR);
+    return;
+  }
   content?.setAttribute(HOLE_ATTR, "");
   for (let element: HTMLElement | null = root; element; element = element.parentElement) {
     const style = getComputedStyle(element);
     if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) element.setAttribute(HOLE_ATTR, "");
   }
-  if (!scanInside || !content) return;
+  // While the video floats, the page covers the player on purpose, to say so.
+  if (!scanInside || !content || isNativePlayerFloating()) return;
   const box = content.getBoundingClientRect();
   const boxArea = box.width * box.height;
   const found: string[] = [];
@@ -243,6 +268,15 @@ function track() {
     void closeNative("failed");
     return;
   }
+  if (openedInfo && frameCount % COVER_SCAN_FRAMES === 0) {
+    const wanted = pickSource(openedInfo);
+    if (wanted && wanted.audioUrl !== openedAudioUrl) {
+      attempted.delete(openedVideoId ?? "");
+      void closeNative("audio-changed");
+      return;
+    }
+  }
+  if (frameCount % OVERLAY_SCAN_FRAMES === 0) miniCovered = isMini() && isCoveredByPage();
   const frame = currentFrame();
   if (!frame) {
     missingFrames += 1;
@@ -252,7 +286,7 @@ function track() {
     }
   } else {
     missingFrames = 0;
-    const key = [frame.x, frame.y, frame.width, frame.height, frame.radius].map((n) => n.toFixed(1)).join(",");
+    const key = JSON.stringify(frame, (_, value) => (typeof value === "number" ? value.toFixed(1) : value));
     if (key !== lastFrameKey) {
       lastFrameKey = key;
       void invoke("native_player_set_frame", { frame }).catch(() => {});
@@ -271,11 +305,11 @@ function toast(message: string) {
 async function openNative(videoId: string): Promise<boolean> {
   const info = await resolveStreamInfo(videoId);
   if (currentVideoId() !== videoId) return false;
-  const source = pickNativeSource(info);
+  const source = pickSource(info);
   if (!source) {
     dbg(
-      `native: no H.264 MP4 with AAC audio, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
-        ` | audio: ${(info.audioTracks ?? []).map((track) => track.mimeType ?? "?").join(", ") || "none"}`,
+      `native: no H.264 MP4 with AAC audio in the wanted language, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
+        ` | audio: ${(info.audioTracks ?? []).map((track) => `${track.languageCode ?? "?"} ${track.mimeType ?? "?"}`).join(", ") || "none"}`,
     );
     return false;
   }
@@ -319,11 +353,15 @@ async function openNative(videoId: string): Promise<boolean> {
       void closeNative("failed");
     },
     onGone: () => void closeNative("gone"),
+    onNote: (note) => dbg(`native pip: ${note}`),
   });
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
   openedQuality = source.label;
+  openedInfo = info;
+  openedAudioUrl = source.audioUrl;
+  miniCovered = false;
   lastFrameKey = "";
   missingFrames = 0;
   frameCount = 0;
@@ -338,6 +376,7 @@ async function closeNative(reason: CloseReason) {
   active = false;
   removeHole();
   openedVideoId = null;
+  openedInfo = null;
   const last = detachFacade();
   const closedAt = await invoke<number>("native_player_close").catch(() => 0);
   dbg(`native: closed (${reason}) at ${(closedAt || last.time).toFixed(1)}s`);

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { usePlayerStore } from "../store/usePlayerStore";
 
 /**
  * STEP 2 of the native player: a stand-in for the page's `<video>` element.
@@ -31,6 +32,12 @@ export type NativeState = {
   width: number;
   height: number;
   bufferedEnd: number;
+  /** Whether iOS would let the video float now. */
+  pipPossible: boolean;
+  /** Whether it floats over the app because the page asked for it (not while the app is away). */
+  floating: boolean;
+  /** What happened to Picture in Picture on the native side since the last report, for the log. */
+  notes: string[];
 };
 
 export type FacadeStart = {
@@ -45,6 +52,8 @@ export type FacadeStart = {
   onFailed: (message: string) => void;
   /** The native player is gone without being closed from here. */
   onGone: () => void;
+  /** The native side has something for the log. */
+  onNote: (note: string) => void;
 };
 
 const POLL_MS = 250;
@@ -92,6 +101,17 @@ export function isNativePlayerReady(): boolean {
   return facade?.state?.ready ?? false;
 }
 
+/** Whether the native player's video floats over the app, as asked for with the page's button. */
+export function isNativePlayerFloating(): boolean {
+  return facade?.state?.floating ?? false;
+}
+
+/** The facts that decide whether the native player's video can float, as one short line. */
+export function nativePlayerPipDiagnosis(): string {
+  const state = facade?.state;
+  return `native possible=${state?.pipPossible ?? "?"} ready=${state?.ready ?? false} playing=${state?.playing ?? false}`;
+}
+
 // ---- the real element underneath ------------------------------------------------------------------
 
 function realGet<T>(element: HTMLMediaElement, name: keyof HTMLMediaElement): T {
@@ -120,7 +140,7 @@ function hasExternalAudio(): boolean {
 }
 
 /** What the page has set for the volume of the element that carries the sound, read before taking over. */
-export function snapshotSettings(video: HTMLVideoElement): Omit<FacadeStart, "time" | "onFailed" | "onGone"> {
+export function snapshotSettings(video: HTMLVideoElement): Omit<FacadeStart, "time" | "onFailed" | "onGone" | "onNote"> {
   const audio = playerRoot()?.querySelector<HTMLAudioElement>("audio") ?? null;
   const source: HTMLMediaElement = audio ?? video;
   return {
@@ -368,7 +388,11 @@ function adoptElements(current: Facade) {
 function apply(current: Facade, state: NativeState) {
   const now = performance.now();
   const wasReady = current.state?.ready ?? false;
+  const wasFloating = current.state?.floating ?? false;
   current.state = state;
+  for (const note of state.notes) current.start.onNote(note);
+  // The event the page's player follows WebKit's own floating window by.
+  if (state.floating !== wasFloating) emit(current, "webkitpresentationmodechanged");
 
   if (state.failed) {
     current.start.onFailed(state.error || "the video could not be played");
@@ -399,8 +423,15 @@ function apply(current: Facade, state: NativeState) {
   // Starts and stops that did not come from here (the floating window's own buttons, an interruption).
   if (now - current.commandAt > SETTLE_MS) {
     if (!state.playing && !state.waiting && current.intent && !state.ended) {
-      current.intent = false;
-      emit(current, "pause");
+      const player = usePlayerStore.getState();
+      if (player.isPlaying) {
+        // The page's player answers a `pause` event it did not ask for by playing again, so tell it that the
+        // video is to be paused; it then pauses this stand-in itself.
+        player.setIsPlaying(false);
+      } else {
+        current.intent = false;
+        emit(current, "pause");
+      }
     } else if (state.playing && !current.intent) {
       current.intent = true;
       emit(current, "play");
@@ -505,5 +536,6 @@ export function detachFacade(): { time: number; playing: boolean } {
   restore(current.video, VIDEO_PROPERTIES);
   for (const audio of silencedAudio) restore(audio, AUDIO_PROPERTIES);
   silencedAudio.clear();
+  if (current.state?.floating) emit(current, "webkitpresentationmodechanged");
   return { time, playing };
 }

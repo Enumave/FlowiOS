@@ -5,7 +5,7 @@ import { useUiStore } from "../store/useUiStore";
 import "./pipDebug";
 // The native AVPlayer, which floats by itself when the app is left (see nativePlayer.ts).
 import "./nativePlayer";
-import { isNativePlayerActive } from "./nativeVideoFacade";
+import { isNativePlayerActive, isNativePlayerFloating, nativePlayerPipDiagnosis } from "./nativeVideoFacade";
 
 /** Writes to the temporary on-screen log, if it is there. */
 export function dbg(message: string) {
@@ -63,11 +63,13 @@ export function nativePipAvailable(): boolean {
 
 /** Whether the video is in the floating window now. */
 export function nativePipActive(video: HTMLVideoElement): boolean {
+  if (isNativePlayerActive()) return isNativePlayerFloating();
   return (video as PresentationVideo).webkitPresentationMode === PICTURE_IN_PICTURE;
 }
 
 /** The facts that decide whether WebKit accepts the video, as one short line to show when it does not. */
 export function nativePipDiagnosis(video: HTMLVideoElement): string {
+  if (isNativePlayerActive()) return nativePlayerPipDiagnosis();
   const target = video as PresentationVideo & { disablePictureInPicture?: boolean };
   let supports: string;
   try {
@@ -91,13 +93,21 @@ export function nativePipDiagnosis(video: HTMLVideoElement): string {
 
 export type NativePipResult = { ok: true; action: "entered" | "exited" } | { ok: false; reason: string };
 
+function floatNativePlayer(on: boolean) {
+  invoke("native_player_set_pip", { on }).catch((error) => dbg(`native pip: button: ${String(error)}`));
+}
+
 /**
  * Sends the video to Picture in Picture, or back into the page if it is there already. When it cannot,
  * it says why, so the caller can show that rather than doing nothing.
  */
 export function toggleNativePip(video: HTMLVideoElement): NativePipResult {
-  // The native player floats by itself when the app is left; the page's video is only a stand-in then.
-  if (isNativePlayerActive()) return { ok: false, reason: "The video floats by itself when you leave the app." };
+  // The page's video is only a stand-in then: the native player is what floats.
+  if (isNativePlayerActive()) {
+    const floating = isNativePlayerFloating();
+    floatNativePlayer(!floating);
+    return { ok: true, action: floating ? "exited" : "entered" };
+  }
   if (!nativePipAvailable()) return { ok: false, reason: `no presentation-mode API (${nativePipDiagnosis(video)})` };
   const target = video as PresentationVideo;
   try {
@@ -128,6 +138,10 @@ export function watchNativePipStart(video: HTMLVideoElement, onFailed: (diagnosi
 
 /** Brings the video back from the floating window into the page. */
 export function exitNativePip(video: HTMLVideoElement) {
+  if (isNativePlayerActive()) {
+    floatNativePlayer(false);
+    return;
+  }
   try {
     (video as PresentationVideo).webkitSetPresentationMode?.("inline");
   } catch {

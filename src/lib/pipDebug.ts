@@ -13,7 +13,7 @@ const SHOWN_LINES = 22;
 const lines: string[] = [];
 /** The latest lines about the native player, kept at the top where they cannot scroll away. */
 const pinned: string[] = [];
-const MAX_PINNED = 3;
+const MAX_PINNED = 10;
 let box: HTMLPreElement | null = null;
 let pill: HTMLButtonElement | null = null;
 let hidden = false;
