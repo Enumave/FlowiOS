@@ -1,36 +1,59 @@
 //! Native `AVPlayer` for iOS, drawn BEHIND the web view.
 //!
 //! Why: a `<video>` in a web view cannot ask iOS to float it when the app is left. An
-//! `AVPlayerViewController` can (`canStartPictureInPictureAutomaticallyFromInline`), which is what
-//! gives the swipe-up-to-leave Picture in Picture that YouTube's own app has.
+//! `AVPictureInPictureController` on an `AVPlayerLayer` can
+//! (`canStartPictureInPictureAutomaticallyFromInline`), which is what gives the swipe-up-to-leave Picture in
+//! Picture that YouTube's own app has. It is used directly, not through `AVPlayerViewController`, because it says
+//! whether the window can start and why it did not, and it can also be started from the page's button.
 //!
 //! The native picture sits under the web view and the web view is made see-through, so Flow's own
 //! controls, gestures and subtitles stay on top, in the page, as before. The page tells this side where
-//! the player is (`native_player_set_frame`). Only compiled for iOS, and only from src-tauri/src/ (see
+//! the player is (`native_player_set_frame`). The in-app mini player floats over other pages, so there the
+//! picture goes in front of the web view, with openings for the page's buttons. Only compiled for iOS, and only from src-tauri/src/ (see
 //! ios-immersive.py).
 
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-use objc2::encode::{Encode, Encoding};
+use block2::Block;
+use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::rc::{Allocated, Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{class, msg_send};
+use objc2::runtime::{AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
+use objc2::{class, msg_send, sel};
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use crate::ios_chrome::{on_main_thread, root_view_controller};
+use crate::ios_chrome::{on_main_thread, root_view_controller, set_playback_audio_session};
 
-// `AVPlayerViewController` lives in AVKit; the web view is WebKit's.
+// `AVPictureInPictureController` lives in AVKit; the web view is WebKit's.
 #[link(name = "AVKit", kind = "framework")]
 #[link(name = "AVFoundation", kind = "framework")]
+#[link(name = "QuartzCore", kind = "framework")]
 #[link(name = "WebKit", kind = "framework")]
 unsafe extern "C" {}
 
-/// The player and its view controller while one is open, or null. Main thread only.
+/// The player, the view that holds its picture, the picture itself (an `AVPlayerLayer`, owned by the view) and
+/// what floats it, while one is open, or null. Main thread only.
 static PLAYER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
-static CONTROLLER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+static VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+static LAYER: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+static PIP: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// Whether the view is in front of the web view (the mini player) rather than behind it.
+static ON_TOP: AtomicBool = AtomicBool::new(false);
+/// Where the floating window is between its states, and whether the page's button asked for it.
+static PIP_STARTING: AtomicBool = AtomicBool::new(false);
+static PIP_STOPPING: AtomicBool = AtomicBool::new(false);
+static PIP_BY_BUTTON: AtomicBool = AtomicBool::new(false);
+/// Whether to carry on playing once the floating window is gone.
+static PLAY_AFTER_PIP: AtomicBool = AtomicBool::new(false);
+/// Whether the video was playing when the app began to be left, and whether the app then really left.
+static WAS_PLAYING: AtomicBool = AtomicBool::new(false);
+static LEFT: AtomicBool = AtomicBool::new(false);
+/// What happened to the floating window since the page last asked.
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+const MAX_NOTES: usize = 40;
 /// The app's web view while the player is open (it lives as long as the app; not owned here), and what
 /// it and its parents looked like before they were made see-through, to put back on close.
 static WEB_VIEW: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
@@ -74,16 +97,34 @@ pub struct PlayerState {
     width: f64,
     height: f64,
     buffered_end: f64,
+    pip_possible: bool,
+    /// Floating over the app, because the page's button asked for it.
+    floating: bool,
+    notes: Vec<String>,
 }
 
-/// Where the player is on the page, in page pixels (which are points), from the page's top left.
+/// A box in page pixels (which are points).
 #[derive(Clone, Deserialize)]
+pub struct Cutout {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+/// Where the player is on the page, in page pixels, from the page's top left.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Frame {
     x: f64,
     y: f64,
     width: f64,
     height: f64,
     radius: f64,
+    /// In front of the web view rather than behind it.
+    on_top: bool,
+    /// Round openings in a picture that is in front, from its top left, where the page shows through.
+    cutouts: Vec<Cutout>,
 }
 
 #[repr(C)]
@@ -117,6 +158,16 @@ struct CGRect {
 // SAFETY: matches the layout and encoding of CoreGraphics' `CGRect`.
 unsafe impl Encode for CGRect {
     const ENCODING: Encoding = Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
+}
+
+/// CoreGraphics' `CGPath`, only ever handled by pointer.
+#[repr(C)]
+struct CGPath {
+    _private: [u8; 0],
+}
+// SAFETY: matches the encoding of CoreGraphics' `CGPathRef`.
+unsafe impl RefEncode for CGPath {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGPath", &[]));
 }
 
 /// CoreMedia's `CMTime`: `value / timescale` seconds, valid while `flags` has bit 0 set.
@@ -228,10 +279,40 @@ unsafe fn find_web_view(view: *mut AnyObject, depth: u32) -> *mut AnyObject {
     std::ptr::null_mut()
 }
 
-/// Puts the player's view where the page says the player is.
+/// Cuts `cutouts` out of `view`, so that the page's own buttons show there, or takes that away if there are none.
 ///
-/// SAFETY: both views must be live. Main thread.
-unsafe fn apply_frame(view: *mut AnyObject, web_view: *mut AnyObject, frame: &Frame) {
+/// SAFETY: `view` must be live. Main thread.
+unsafe fn cut_out(view_layer: *mut AnyObject, bounds: CGRect, cutouts: &[Cutout]) {
+    // SAFETY: per the contract.
+    unsafe {
+        if cutouts.is_empty() {
+            let _: () = msg_send![view_layer, setMask: std::ptr::null_mut::<AnyObject>()];
+            return;
+        }
+        let path: *mut AnyObject = msg_send![class!(UIBezierPath), bezierPathWithRect: bounds];
+        for cutout in cutouts {
+            let rect = CGRect {
+                origin: CGPoint { x: cutout.x, y: cutout.y },
+                size: CGSize { width: cutout.width, height: cutout.height },
+            };
+            let circle: *mut AnyObject = msg_send![class!(UIBezierPath), bezierPathWithOvalInRect: rect];
+            let _: () = msg_send![path, appendPath: circle];
+        }
+        let outline: *const CGPath = msg_send![path, CGPath];
+        // The constant's value is this name.
+        let even_odd: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"even-odd".as_ptr()];
+        let mask: *mut AnyObject = msg_send![class!(CAShapeLayer), layer];
+        let _: () = msg_send![mask, setFrame: bounds];
+        let _: () = msg_send![mask, setFillRule: even_odd];
+        let _: () = msg_send![mask, setPath: outline];
+        let _: () = msg_send![view_layer, setMask: mask];
+    }
+}
+
+/// Puts the player's view and its picture where the page says the player is.
+///
+/// SAFETY: all three must be live. Main thread.
+unsafe fn apply_frame(view: *mut AnyObject, picture: *mut AnyObject, web_view: *mut AnyObject, frame: &Frame) {
     // SAFETY: per the contract.
     unsafe {
         let web_frame: CGRect = msg_send![web_view, frame];
@@ -245,9 +326,27 @@ unsafe fn apply_frame(view: *mut AnyObject, web_view: *mut AnyObject, frame: &Fr
                 height: frame.height.max(0.0),
             },
         };
+        let bounds = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: rect.size,
+        };
+        // Layers glide to a new place by default, which would trail behind the page.
+        let _: () = msg_send![class!(CATransaction), begin];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
         let _: () = msg_send![view, setFrame: rect];
+        let _: () = msg_send![picture, setFrame: bounds];
         let layer: *mut AnyObject = msg_send![view, layer];
         let _: () = msg_send![layer, setCornerRadius: frame.radius.max(0.0)];
+        cut_out(layer, bounds, &frame.cutouts);
+        let _: () = msg_send![class!(CATransaction), commit];
+        if ON_TOP.swap(frame.on_top, Ordering::AcqRel) != frame.on_top {
+            let parent: *mut AnyObject = msg_send![web_view, superview];
+            if frame.on_top {
+                let _: () = msg_send![parent, insertSubview: view, aboveSubview: web_view];
+            } else {
+                let _: () = msg_send![parent, insertSubview: view, belowSubview: web_view];
+            }
+        }
     }
 }
 
@@ -304,12 +403,314 @@ unsafe fn make_opaque_again(web_view: *mut AnyObject, root_view: *mut AnyObject)
     }
 }
 
+/// Adds a line for the page's log. Kept until the page asks for the player's state, because the ones that
+/// matter come while the app is being left, when the page may not be running.
+fn note(line: impl Into<String>) {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    let at = STARTED.get_or_init(Instant::now).elapsed().as_secs_f64();
+    let mut notes = NOTES.lock().unwrap_or_else(PoisonError::into_inner);
+    if notes.len() >= MAX_NOTES {
+        notes.remove(0);
+    }
+    notes.push(format!("[{at:.2}] {}", line.into()));
+}
+
+/// An `NSError` as its domain, code and description.
+///
+/// SAFETY: `error` must be nil or a live `NSError`.
+unsafe fn describe_error(error: *mut AnyObject) -> String {
+    if error.is_null() {
+        return "no reason given".to_string();
+    }
+    // SAFETY: per the contract.
+    unsafe {
+        let domain: *mut AnyObject = msg_send![error, domain];
+        let code: isize = msg_send![error, code];
+        let description: *mut AnyObject = msg_send![error, localizedDescription];
+        format!("{} {code}: {}", rust_string(domain), rust_string(description))
+    }
+}
+
+/// Whether the video is in the floating window. Main thread.
+fn pip_active() -> bool {
+    let pip = PIP.load(Ordering::Acquire);
+    if pip.is_null() {
+        return false;
+    }
+    // SAFETY: live while stored; main thread.
+    let active: Bool = unsafe { msg_send![pip, isPictureInPictureActive] };
+    active.as_bool()
+}
+
+/// Whether iOS would start the floating window now. Main thread.
+fn pip_possible() -> bool {
+    let pip = PIP.load(Ordering::Acquire);
+    if pip.is_null() {
+        return false;
+    }
+    // SAFETY: live while stored; main thread.
+    let possible: Bool = unsafe { msg_send![pip, isPictureInPicturePossible] };
+    possible.as_bool()
+}
+
+/// The player's rate, 0 when paused or gone. Main thread.
+fn player_rate() -> f32 {
+    let player = PLAYER.load(Ordering::Acquire);
+    if player.is_null() {
+        return 0.0;
+    }
+    // SAFETY: live while stored; main thread.
+    unsafe { msg_send![player, rate] }
+}
+
+fn stop_pip() {
+    let pip = PIP.load(Ordering::Acquire);
+    if pip.is_null() || !pip_active() || PIP_STOPPING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    PLAY_AFTER_PIP.store(player_rate() != 0.0, Ordering::Release);
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let _: () = msg_send![pip, stopPictureInPicture];
+    }
+}
+
+extern "C-unwind" fn pip_will_start(_delegate: &AnyObject, _selector: Sel, _pip: *mut AnyObject) {
+    PIP_STARTING.store(true, Ordering::Release);
+    note("will start");
+}
+
+extern "C-unwind" fn pip_did_start(_delegate: &AnyObject, _selector: Sel, _pip: *mut AnyObject) {
+    PIP_STARTING.store(false, Ordering::Release);
+    note("DID START");
+}
+
+extern "C-unwind" fn pip_failed_to_start(
+    _delegate: &AnyObject,
+    _selector: Sel,
+    _pip: *mut AnyObject,
+    error: *mut AnyObject,
+) {
+    PIP_STARTING.store(false, Ordering::Release);
+    PIP_BY_BUTTON.store(false, Ordering::Release);
+    // SAFETY: AVKit passes a live error, on the main thread.
+    note(format!("FAILED to start: {}", unsafe { describe_error(error) }));
+}
+
+extern "C-unwind" fn pip_will_stop(_delegate: &AnyObject, _selector: Sel, _pip: *mut AnyObject) {
+    PIP_STOPPING.store(true, Ordering::Release);
+}
+
+extern "C-unwind" fn pip_did_stop(_delegate: &AnyObject, _selector: Sel, _pip: *mut AnyObject) {
+    PIP_STOPPING.store(false, Ordering::Release);
+    PIP_BY_BUTTON.store(false, Ordering::Release);
+    note(format!("did stop, rate={:.1}", player_rate()));
+    // Coming back into the app is not a pause.
+    if PLAY_AFTER_PIP.swap(false, Ordering::AcqRel) && player_rate() == 0.0 {
+        play_on_main();
+    }
+}
+
+/// The floating window's own "back to the app" button. The page still has the player where it was, so there is
+/// nothing to rebuild and iOS can fly the picture back into place at once.
+extern "C-unwind" fn pip_restore(
+    _delegate: &AnyObject,
+    _selector: Sel,
+    _pip: *mut AnyObject,
+    done: *mut Block<dyn Fn(Bool)>,
+) {
+    PIP_STOPPING.store(true, Ordering::Release);
+    PLAY_AFTER_PIP.store(player_rate() != 0.0, Ordering::Release);
+    // SAFETY: AVKit passes a live block, or nil.
+    if let Some(done) = unsafe { done.as_ref() } {
+        done.call((Bool::YES,));
+    }
+}
+
+/// The one object told what the floating window does, made on first use and never released (the controller
+/// only holds it weakly), or null if it could not be made. Main thread.
+fn pip_delegate() -> *mut AnyObject {
+    static DELEGATE: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+    let existing = DELEGATE.load(Ordering::Acquire);
+    if !existing.is_null() {
+        return existing;
+    }
+    let Some(mut builder) = ClassBuilder::new(c"FlowPictureInPictureDelegate", class!(NSObject)) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the methods have the shapes AVPictureInPictureControllerDelegate gives them.
+    unsafe {
+        if let Some(protocol) = AnyProtocol::get(c"AVPictureInPictureControllerDelegate") {
+            builder.add_protocol(protocol);
+        }
+        builder.add_method(
+            sel!(pictureInPictureControllerWillStartPictureInPicture:),
+            pip_will_start as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(pictureInPictureControllerDidStartPictureInPicture:),
+            pip_did_start as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(pictureInPictureController:failedToStartPictureInPictureWithError:),
+            pip_failed_to_start as extern "C-unwind" fn(_, _, _, _),
+        );
+        builder.add_method(
+            sel!(pictureInPictureControllerWillStopPictureInPicture:),
+            pip_will_stop as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(pictureInPictureControllerDidStopPictureInPicture:),
+            pip_did_stop as extern "C-unwind" fn(_, _, _),
+        );
+        builder.add_method(
+            sel!(pictureInPictureController:restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:),
+            pip_restore as extern "C-unwind" fn(_, _, _, _),
+        );
+        let class = builder.register();
+        let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+        let created: Option<Retained<AnyObject>> = msg_send![allocated, init];
+        let delegate = created.map_or(std::ptr::null_mut(), Retained::into_raw);
+        DELEGATE.store(delegate, Ordering::Release);
+        delegate
+    }
+}
+
+/// The controller that floats `layer`'s video, by itself when the app is left, or null if the device cannot.
+/// The caller owns the reference.
+///
+/// SAFETY: `layer` must be a live `AVPlayerLayer`. Main thread.
+unsafe fn make_pip(layer: *mut AnyObject) -> *mut AnyObject {
+    // SAFETY: per the contract.
+    unsafe {
+        let supported: Bool = msg_send![class!(AVPictureInPictureController), isPictureInPictureSupported];
+        if !supported.as_bool() {
+            note("this device says it has no Picture in Picture");
+            return std::ptr::null_mut();
+        }
+        let allocated: Allocated<AnyObject> = msg_send![class!(AVPictureInPictureController), alloc];
+        let created: Option<Retained<AnyObject>> = msg_send![allocated, initWithPlayerLayer: layer];
+        let Some(pip) = created else {
+            note("AVPictureInPictureController could not be created");
+            return std::ptr::null_mut();
+        };
+        let pip = Retained::into_raw(pip);
+        let _: () = msg_send![pip, setDelegate: pip_delegate()];
+        // The point of all this: floats the video by itself when the app is swiped away.
+        let _: () = msg_send![pip, setCanStartPictureInPictureAutomaticallyFromInline: Bool::YES];
+        pip
+    }
+}
+
+/// Makes the app's audio session one that may play on in the background, which Picture in Picture needs, and
+/// starts it. Set again for each video, in case something else in the app has changed it since launch.
+fn activate_audio_session() {
+    set_playback_audio_session();
+    // SAFETY: AVFoundation calls on the main thread; `error` is only written to by the call.
+    unsafe {
+        let session: *mut AnyObject = msg_send![class!(AVAudioSession), sharedInstance];
+        let mut error: *mut AnyObject = std::ptr::null_mut();
+        let done: Bool = msg_send![session, setActive: Bool::YES, error: &mut error];
+        if !done.as_bool() {
+            note(format!("the audio session did not start: {}", describe_error(error)));
+        }
+    }
+}
+
+/// The app is about to stop being the active one. iOS decides about the floating window right here, so this
+/// writes down everything the decision can depend on.
+pub(crate) fn app_will_resign_active() {
+    let layer = LAYER.load(Ordering::Acquire);
+    if layer.is_null() {
+        return;
+    }
+    let playing = player_rate() != 0.0;
+    WAS_PLAYING.store(playing, Ordering::Release);
+    LEFT.store(false, Ordering::Release);
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let pip = PIP.load(Ordering::Acquire);
+        let auto: Bool = if pip.is_null() {
+            Bool::NO
+        } else {
+            msg_send![pip, canStartPictureInPictureAutomaticallyFromInline]
+        };
+        let ready: Bool = msg_send![layer, isReadyForDisplay];
+        let bounds: CGRect = msg_send![layer, bounds];
+        let session: *mut AnyObject = msg_send![class!(AVAudioSession), sharedInstance];
+        let category: *mut AnyObject = msg_send![session, category];
+        note(format!(
+            "leaving: possible={} auto={} active={} playing={playing} picture={} size={:.0}x{:.0} front={} audio={}",
+            pip_possible(),
+            auto.as_bool(),
+            pip_active(),
+            ready.as_bool(),
+            bounds.size.width,
+            bounds.size.height,
+            ON_TOP.load(Ordering::Acquire),
+            rust_string(category).trim_start_matches("AVAudioSessionCategory"),
+        ));
+    }
+}
+
+/// The app really left. If iOS has not floated a video that was playing, asks for it outright: it may be too late,
+/// but then iOS says why.
+pub(crate) fn app_did_enter_background() {
+    let pip = PIP.load(Ordering::Acquire);
+    if pip.is_null() {
+        return;
+    }
+    LEFT.store(true, Ordering::Release);
+    let starting = PIP_STARTING.load(Ordering::Acquire);
+    let active = pip_active();
+    note(format!("in background: active={active} starting={starting}"));
+    if active || starting || !WAS_PLAYING.load(Ordering::Acquire) {
+        return;
+    }
+    note("iOS did not start it by itself; asking");
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let _: () = msg_send![pip, startPictureInPicture];
+    }
+}
+
+/// The app is back. A video that floated because the app was left goes back into its place; one floated with the
+/// page's button stays where it is.
+pub(crate) fn app_did_become_active() {
+    if LEFT.swap(false, Ordering::AcqRel) && !PIP_BY_BUTTON.load(Ordering::Acquire) {
+        stop_pip();
+    }
+}
+
+/// Floats the video, or brings it back, for the page's button.
+fn set_pip_on_main(on: bool) -> Result<(), String> {
+    if !on {
+        stop_pip();
+        return Ok(());
+    }
+    let pip = PIP.load(Ordering::Acquire);
+    if pip.is_null() || !pip_possible() {
+        return Err("iOS does not allow it now".to_string());
+    }
+    PIP_BY_BUTTON.store(true, Ordering::Release);
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let _: () = msg_send![pip, startPictureInPicture];
+    }
+    Ok(())
+}
+
 /// Takes down the player if there is one: out of the window, stopped, released, the web view opaque
 /// again. Returns where it was, in seconds.
 fn close_on_main() -> f64 {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     let player = PLAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
-    let controller = CONTROLLER.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    let view = VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    let layer = LAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    let pip = PIP.swap(std::ptr::null_mut(), Ordering::AcqRel);
+    for flag in [&PIP_STARTING, &PIP_STOPPING, &PIP_BY_BUTTON, &PLAY_AFTER_PIP, &WAS_PLAYING, &LEFT, &ON_TOP] {
+        flag.store(false, Ordering::Release);
+    }
     let web_view = WEB_VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let mut seconds = 0.0;
     // SAFETY: the pointers are the ones `open_on_main` made from its own references, so taking those
@@ -320,14 +721,18 @@ fn close_on_main() -> f64 {
             seconds = cm_seconds(time);
             let _: () = msg_send![player, pause];
         }
-        if !controller.is_null() {
-            let nothing: *mut AnyObject = std::ptr::null_mut();
-            let _: () = msg_send![controller, setPlayer: nothing];
-            let _: () = msg_send![controller, willMoveToParentViewController: nothing];
-            let view: *mut AnyObject = msg_send![controller, view];
+        let nothing: *mut AnyObject = std::ptr::null_mut();
+        if !pip.is_null() {
+            let _: () = msg_send![pip, setDelegate: nothing];
+            let _: () = msg_send![pip, stopPictureInPicture];
+            drop(Retained::from_raw(pip));
+        }
+        if !layer.is_null() {
+            let _: () = msg_send![layer, setPlayer: nothing];
+        }
+        if !view.is_null() {
             let _: () = msg_send![view, removeFromSuperview];
-            let _: () = msg_send![controller, removeFromParentViewController];
-            drop(Retained::from_raw(controller));
+            drop(Retained::from_raw(view));
         }
         if !web_view.is_null() {
             let root = root_view_controller();
@@ -445,8 +850,8 @@ fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64;
     // The player keeps the item once it has it; this reference is let go of when the function ends, on every path.
     // SAFETY: `item` is the retained pointer `build_item` made.
     let item_owner = unsafe { Retained::from_raw(item) };
-    // SAFETY: UIKit/AVFoundation calls on the main thread. The player and the controller are each kept
-    // alive by one reference turned into a raw pointer here and given back in `close_on_main`.
+    // SAFETY: UIKit/AVFoundation calls on the main thread. The player, the view and what floats it are each
+    // kept alive by one reference turned into a raw pointer here and given back in `close_on_main`.
     unsafe {
         let root = root_view_controller();
         if root.is_null() {
@@ -470,34 +875,33 @@ fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64;
         };
         let player = Retained::into_raw(player);
 
-        let allocated: Allocated<AnyObject> = msg_send![class!(AVPlayerViewController), alloc];
+        let allocated: Allocated<AnyObject> = msg_send![class!(UIView), alloc];
         let created: Option<Retained<AnyObject>> = msg_send![allocated, init];
-        let Some(controller) = created else {
+        let Some(view) = created else {
             drop(Retained::from_raw(player));
-            return Err("AVPlayerViewController could not be created".to_string());
+            return Err("a view for the player could not be created".to_string());
         };
-        let controller = Retained::into_raw(controller);
-
-        let _: () = msg_send![controller, setPlayer: player];
-        let _: () = msg_send![controller, setAllowsPictureInPicturePlayback: Bool::YES];
-        // The point of all this: floats the video by itself when the app is swiped away.
-        let _: () = msg_send![controller, setCanStartPictureInPictureAutomaticallyFromInline: Bool::YES];
-        // Flow's own controls are in the page, over the picture.
-        let _: () = msg_send![controller, setShowsPlaybackControls: Bool::NO];
-
-        let view: *mut AnyObject = msg_send![controller, view];
+        let view = Retained::into_raw(view);
+        // The view keeps the picture alive.
+        let picture: *mut AnyObject = msg_send![class!(AVPlayerLayer), playerLayerWithPlayer: player];
+        let view_layer: *mut AnyObject = msg_send![view, layer];
+        let _: () = msg_send![view_layer, addSublayer: picture];
+        // Flow's own controls are in the page: touches go to it even where the picture is in front.
+        let _: () = msg_send![view, setUserInteractionEnabled: Bool::NO];
         // While iOS hands the video to the floating window the picture goes blank for a moment; black
         // there, instead of whatever lies behind, keeps that from showing as a flash.
         let black: *mut AnyObject = msg_send![class!(UIColor), blackColor];
         let _: () = msg_send![view, setBackgroundColor: black];
         let _: () = msg_send![view, setClipsToBounds: Bool::YES];
-        apply_frame(view, web_view, frame);
 
         make_see_through(web_view, root_view, backdrop);
-        let _: () = msg_send![root, addChildViewController: controller];
-        // Under the web view, so that the page (and its touches) stay on top.
+        // Under the web view, so that the page stays on top; `apply_frame` moves it in front for the mini player.
         let _: () = msg_send![parent, insertSubview: view, belowSubview: web_view];
-        let _: () = msg_send![controller, didMoveToParentViewController: root];
+        apply_frame(view, picture, web_view, frame);
+
+        // Both before playback starts, so that iOS sees a video that may float from its first frame.
+        activate_audio_session();
+        let pip = make_pip(picture);
 
         // Spectral keeps the voice's pitch at any speed, as the page's own video does.
         let spectral: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"Spectral".as_ptr()];
@@ -514,7 +918,9 @@ fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64;
         }
 
         PLAYER.store(player, Ordering::Release);
-        CONTROLLER.store(controller, Ordering::Release);
+        VIEW.store(view, Ordering::Release);
+        LAYER.store(picture, Ordering::Release);
+        PIP.store(pip, Ordering::Release);
         WEB_VIEW.store(web_view, Ordering::Release);
     }
     Ok(())
@@ -587,6 +993,9 @@ fn state_on_main() -> Option<PlayerState> {
             width: 0.0,
             height: 0.0,
             buffered_end: 0.0,
+            pip_possible: pip_possible(),
+            floating: pip_active() && PIP_BY_BUTTON.load(Ordering::Acquire),
+            notes: std::mem::take(&mut *NOTES.lock().unwrap_or_else(PoisonError::into_inner)),
         };
         if item.is_null() {
             return Some(state);
@@ -714,18 +1123,24 @@ pub async fn native_player_open(
 #[tauri::command]
 pub fn native_player_set_frame(app: AppHandle, frame: Frame) -> Result<(), String> {
     app.run_on_main_thread(move || {
-        let controller = CONTROLLER.load(Ordering::Acquire);
+        let view = VIEW.load(Ordering::Acquire);
+        let picture = LAYER.load(Ordering::Acquire);
         let web_view = WEB_VIEW.load(Ordering::Acquire);
-        if controller.is_null() || web_view.is_null() {
+        if view.is_null() || picture.is_null() || web_view.is_null() {
             return;
         }
-        // SAFETY: both are live while stored; main thread.
+        // SAFETY: all are live while stored; main thread.
         unsafe {
-            let view: *mut AnyObject = msg_send![controller, view];
-            apply_frame(view, web_view, &frame);
+            apply_frame(view, picture, web_view, &frame);
         }
     })
     .map_err(|error| error.to_string())
+}
+
+/// Floats the native player's video over the app (`on`), or brings it back into the page.
+#[tauri::command]
+pub async fn native_player_set_pip(app: AppHandle, on: bool) -> Result<(), String> {
+    on_main_thread(&app, Duration::from_millis(1500), move || set_pip_on_main(on))?
 }
 
 /// Closes the native player and returns where it had got to, in seconds.
