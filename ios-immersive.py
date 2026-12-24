@@ -48,6 +48,7 @@ replace(
     "            ios_player::native_player_seek,\n"
     "            ios_player::native_player_set_rate,\n"
     "            ios_player::native_player_set_volume,\n"
+    "            ios_player::native_player_set_pip,\n"
     "            ios_player::native_player_close,\n"
     "            ios_player::native_player_status,\n",
 )
@@ -56,5 +57,7 @@ replace(
     'apple-native-keyring-store = { version = "1", features = ["protected"] }\n',
     'apple-native-keyring-store = { version = "1", features = ["protected"] }\n'
     "# The home indicator preference (src/ios_chrome.rs). Already in the tree through tauri.\n"
-    'objc2 = "0.6"\n',
+    'objc2 = "0.6"\n'
+    "# The block AVKit passes when a floating video goes back into the app (src/ios_player.rs).\n"
+    'block2 = "0.6"\n',
 )
