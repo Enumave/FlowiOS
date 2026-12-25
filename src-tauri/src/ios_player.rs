@@ -61,6 +61,7 @@ static SAVED_WEB_OPAQUE: AtomicBool = AtomicBool::new(true);
 static SAVED_WEB_BACKGROUND: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static SAVED_SCROLL_BACKGROUND: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 static SAVED_ROOT_BACKGROUND: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+static SAVED_UNDER_PAGE: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
 /// The speed to play at (an `f32`'s bits). AVPlayer starts playing as soon as its rate is set above zero,
 /// so the speed is kept here and applied when playback starts or, if it is playing, at once.
 static DESIRED_RATE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
@@ -368,6 +369,14 @@ unsafe fn make_see_through(web_view: *mut AnyObject, root_view: *mut AnyObject, 
         keep(&SAVED_ROOT_BACKGROUND, root_background);
 
         let clear: *mut AnyObject = msg_send![class!(UIColor), clearColor];
+        // iOS 15+: the colour WebKit paints under the page. Left alone it can fill a "transparent" page with
+        // a solid colour, which hides the player behind it.
+        let has_under_page: Bool = msg_send![web_view, respondsToSelector: sel!(setUnderPageBackgroundColor:)];
+        if has_under_page.as_bool() {
+            let under_page: *mut AnyObject = msg_send![web_view, underPageBackgroundColor];
+            keep(&SAVED_UNDER_PAGE, under_page);
+            let _: () = msg_send![web_view, setUnderPageBackgroundColor: clear];
+        }
         let _: () = msg_send![web_view, setOpaque: Bool::NO];
         let _: () = msg_send![web_view, setBackgroundColor: clear];
         let _: () = msg_send![scroll_view, setOpaque: Bool::NO];
@@ -390,6 +399,7 @@ unsafe fn make_opaque_again(web_view: *mut AnyObject, root_view: *mut AnyObject)
     let web_background = take(&SAVED_WEB_BACKGROUND);
     let scroll_background = take(&SAVED_SCROLL_BACKGROUND);
     let root_background = take(&SAVED_ROOT_BACKGROUND);
+    let under_page = take(&SAVED_UNDER_PAGE);
     let ptr = |kept: &Option<Retained<AnyObject>>| {
         kept.as_ref().map_or(std::ptr::null_mut(), |object| Retained::as_ptr(object).cast_mut())
     };
@@ -400,6 +410,10 @@ unsafe fn make_opaque_again(web_view: *mut AnyObject, root_view: *mut AnyObject)
         let _: () = msg_send![web_view, setBackgroundColor: ptr(&web_background)];
         let _: () = msg_send![scroll_view, setBackgroundColor: ptr(&scroll_background)];
         let _: () = msg_send![root_view, setBackgroundColor: ptr(&root_background)];
+        let has_under_page: Bool = msg_send![web_view, respondsToSelector: sel!(setUnderPageBackgroundColor:)];
+        if has_under_page.as_bool() {
+            let _: () = msg_send![web_view, setUnderPageBackgroundColor: ptr(&under_page)];
+        }
     }
 }
 
@@ -816,6 +830,19 @@ unsafe fn add_track(composition: *mut AnyObject, source_asset: *mut AnyObject, m
     }
 }
 
+/// Starts reading an asset's tracks in the background, without waiting for them.
+///
+/// SAFETY: call inside an autorelease pool; `asset` must be live.
+unsafe fn prime(asset: *mut AnyObject) {
+    // SAFETY: per the contract.
+    unsafe {
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"tracks".as_ptr()];
+        let keys: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: key];
+        let handler = block2::RcBlock::new(|| {});
+        let _: () = msg_send![asset, loadValuesAsynchronouslyForKeys: keys, completionHandler: &*handler];
+    }
+}
+
 /// An `AVPlayerItem` for the video at `video_url`, with the sound of `audio_url` joined to it when there is one
 /// (YouTube serves the best video and audio as separate files). Slow: it waits on the network.
 fn build_item(video_url: &str, audio_url: Option<&str>) -> Result<ItemHandle, String> {
@@ -828,6 +855,9 @@ fn build_item(video_url: &str, audio_url: Option<&str>) -> Result<ItemHandle, St
                 None => video_asset,
                 Some(audio_url) => {
                     let audio_asset = url_asset(audio_url)?;
+                    // Both files start loading now, side by side, instead of one after the other.
+                    prime(video_asset);
+                    prime(audio_asset);
                     let composition: *mut AnyObject = msg_send![class!(AVMutableComposition), composition];
                     add_track(composition, video_asset, c"vide", "video")?;
                     add_track(composition, audio_asset, c"soun", "audio")?;
@@ -874,6 +904,8 @@ fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64;
             return Err("AVPlayer could not be created".to_string());
         };
         let player = Retained::into_raw(player);
+        // Start as soon as the first frames are there, instead of waiting for a large buffer first.
+        let _: () = msg_send![player, setAutomaticallyWaitsToMinimizeStalling: Bool::NO];
 
         let allocated: Allocated<AnyObject> = msg_send![class!(UIView), alloc];
         let created: Option<Retained<AnyObject>> = msg_send![allocated, init];
@@ -1185,4 +1217,41 @@ pub fn native_player_set_rate(app: AppHandle, rate: f64) -> Result<(), String> {
 pub fn native_player_set_volume(app: AppHandle, volume: f64, muted: bool) -> Result<(), String> {
     app.run_on_main_thread(move || set_volume_on_main(volume, muted))
         .map_err(|error| error.to_string())
+}
+
+/// What the native view looks like right now, for the log: whether it is where it should be and showing.
+fn probe_on_main() -> String {
+    let view = VIEW.load(Ordering::Acquire);
+    let layer = LAYER.load(Ordering::Acquire);
+    let web_view = WEB_VIEW.load(Ordering::Acquire);
+    if view.is_null() || layer.is_null() || web_view.is_null() {
+        return "no player".to_string();
+    }
+    // SAFETY: all three are live while stored; main thread.
+    unsafe {
+        let hidden: Bool = msg_send![view, isHidden];
+        let alpha: f64 = msg_send![view, alpha];
+        let frame: CGRect = msg_send![view, frame];
+        let window: *mut AnyObject = msg_send![view, window];
+        let ready: Bool = msg_send![layer, isReadyForDisplay];
+        let web_opaque: Bool = msg_send![web_view, isOpaque];
+        format!(
+            "view hidden={} alpha={:.1} frame={:.0}x{:.0}@{:.0},{:.0} inWindow={} readyForDisplay={} webViewOpaque={}",
+            hidden.as_bool(),
+            alpha,
+            frame.size.width,
+            frame.size.height,
+            frame.origin.x,
+            frame.origin.y,
+            !window.is_null(),
+            ready.as_bool(),
+            web_opaque.as_bool(),
+        )
+    }
+}
+
+/// What the native view looks like right now (for the log).
+#[tauri::command]
+pub async fn native_player_probe(app: AppHandle) -> Result<String, String> {
+    on_main_thread(&app, Duration::from_millis(500), probe_on_main)
 }
