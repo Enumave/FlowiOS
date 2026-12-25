@@ -5,13 +5,7 @@ import { usePlayerStore } from "../store/usePlayerStore";
 import { getSettingValue } from "../store/useAppSettingsStore";
 import { dbg, playerVideo } from "./nativePip";
 import { pickNativeSource, type NativeSource } from "./nativeSource";
-import {
-  attachFacade,
-  detachFacade,
-  isNativePlayerFloating,
-  isNativePlayerReady,
-  snapshotSettings,
-} from "./nativeVideoFacade";
+import { attachFacade, detachFacade, isFacadePending, isNativePlayerFloating, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
 import { SETTINGS } from "./settings/schema";
 import { resolveStreamInfo } from "./streamResolution";
 import type { StreamInfo, StreamVariant } from "../types/video";
@@ -80,6 +74,8 @@ let lastFrameKey = "";
 let missingFrames = 0;
 let frameCount = 0;
 let lastCoverReport = "";
+/** When the native player reopens (other audio), whether it should carry on playing. */
+let reopenPlaying: boolean | null = null;
 /** Videos the native player has already been tried on this launch: a failure is not retried in a loop. */
 const attempted = new Set<string>();
 
@@ -301,67 +297,106 @@ function toast(message: string) {
   useUiStore.getState().showToast({ variant: "error", message, durationMs: 6000 });
 }
 
-/** Starts the native player for the video that is open, if it can play it. Says why in the log if not. */
-async function openNative(videoId: string): Promise<boolean> {
-  const info = await resolveStreamInfo(videoId);
-  if (currentVideoId() !== videoId) return false;
-  const source = pickSource(info);
-  if (!source) {
-    dbg(
-      `native: no H.264 MP4 with AAC audio in the wanted language, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
-        ` | audio: ${(info.audioTracks ?? []).map((track) => `${track.languageCode ?? "?"} ${track.mimeType ?? "?"}`).join(", ") || "none"}`,
-    );
-    return false;
-  }
+/** Hands the page's video back to the web player (it was only standing in), where it had got to. */
+function giveBack(reason: "video-changed" | "no-source" | "failed") {
+  const last = detachFacade();
   const video = playerVideo();
-  const frame = currentFrame();
-  if (!video || !frame) {
+  // A different video has its own state, and the next one is picked up straight away.
+  if (!video || reason === "video-changed") return;
+  if (Number.isFinite(last.time) && last.time > 0.3) video.currentTime = last.time;
+  if (last.playing) void video.play().catch(() => {});
+}
+
+/**
+ * Makes the native player the player for the video that has just opened. The page's video stands in for it
+ * from this very moment, showing "loading", so the web player never plays and there is nothing to hand over
+ * later. The native player opens (a second or two: it reads the video and audio files first) and starts at
+ * the resume position, playing if the page wanted it to.
+ */
+async function openNative(videoId: string): Promise<boolean> {
+  const video = playerVideo();
+  const firstFrame = currentFrame();
+  if (!video || !firstFrame) {
     dbg("native: the player is not on the page yet");
     attempted.delete(videoId);
     return false;
   }
-  const start = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-  const backdrop = pageBackdrop();
   const settings = snapshotSettings(video);
-  // Joining the video to its audio reads both files' headers first; do not wait for ever.
-  let timer = 0;
-  try {
-    await Promise.race([
-      invoke("native_player_open", { url: source.url, audioUrl: source.audioUrl, start, frame, backdrop, settings }),
-      new Promise<never>((_, reject) => {
-        timer = window.setTimeout(() => reject(new Error("the native player took too long to load the video")), OPEN_TIMEOUT_MS);
-      }),
-    ]);
-  } catch (error) {
-    // Makes a late finish of the open stand down.
-    void invoke("native_player_close").catch(() => {});
-    throw error;
-  } finally {
-    window.clearTimeout(timer);
-  }
-  if (currentVideoId() !== videoId) {
-    await invoke("native_player_close").catch(() => {});
-    return false;
-  }
-  // Opening took a while (both files are read first). The page's video went on playing, or was paused, in the
-  // meantime: bring the native player to where it is now.
-  const nowTime = Number.isFinite(video.currentTime) ? video.currentTime : start;
-  const stillPlaying = !video.paused && !video.ended;
-  if (Math.abs(nowTime - start) > 0.4) void invoke("native_player_seek", { seconds: nowTime }).catch(() => {});
-  if (!stillPlaying && settings.autoplay) void invoke("native_player_pause").catch(() => {});
-  // From here the page's video and audio elements answer for the native player, and the real ones are kept still.
-  attachFacade(video, {
-    time: nowTime,
-    ...settings,
-    autoplay: stillPlaying,
-    onFailed: (message) => {
-      dbg(`native: failed: ${message}`);
-      toast(`Native player failed (${message}); using the normal player.`);
-      void closeNative("failed");
+  const wantsToPlay = reopenPlaying ?? settings.autoplay;
+  reopenPlaying = null;
+  const startedAt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  attachFacade(
+    video,
+    {
+      time: startedAt,
+      ...settings,
+      autoplay: wantsToPlay,
+      onFailed: (message) => {
+        dbg(`native: failed: ${message}`);
+        toast(`Native player failed (${message}); using the normal player.`);
+        void closeNative("failed");
+      },
+      onGone: () => void closeNative("gone"),
+      onNote: (note) => dbg(`native pip: ${note}`),
     },
-    onGone: () => void closeNative("gone"),
-    onNote: (note) => dbg(`native pip: ${note}`),
-  });
+    { pending: true },
+  );
+
+  let info: StreamInfo;
+  let source: NativeSource | null;
+  try {
+    info = await resolveStreamInfo(videoId);
+    if (currentVideoId() !== videoId) {
+      giveBack("video-changed");
+      return false;
+    }
+    source = pickSource(info);
+    if (!source) {
+      dbg(
+        `native: no H.264 MP4 with AAC audio in the wanted language, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
+          ` | audio: ${(info.audioTracks ?? []).map((track) => `${track.languageCode ?? "?"} ${track.mimeType ?? "?"}`).join(", ") || "none"}`,
+      );
+      giveBack("no-source");
+      return false;
+    }
+    const start = pendingStartTime();
+    const frame = currentFrame() ?? firstFrame;
+    const backdrop = pageBackdrop();
+    // Joining the video to its audio reads both files' headers first; do not wait for ever.
+    let timer = 0;
+    try {
+      await Promise.race([
+        invoke("native_player_open", {
+          url: source.url,
+          audioUrl: source.audioUrl,
+          start,
+          frame,
+          backdrop,
+          settings: { ...settings, autoplay: wantsPlayback() },
+        }),
+        new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error("the native player took too long to load the video")), OPEN_TIMEOUT_MS);
+        }),
+      ]);
+    } catch (error) {
+      // Makes a late finish of the open stand down.
+      void invoke("native_player_close").catch(() => {});
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+    if (currentVideoId() !== videoId || !isFacadePending()) {
+      await invoke("native_player_close").catch(() => {});
+      giveBack("video-changed");
+      return false;
+    }
+  } catch (error) {
+    toast(`Native player could not start (${String(error)}); using the normal player.`);
+    giveBack("failed");
+    throw error;
+  }
+
+  markNativeOpened();
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
@@ -373,7 +408,7 @@ async function openNative(videoId: string): Promise<boolean> {
   missingFrames = 0;
   frameCount = 0;
   applyHole(true);
-  dbg(`native: open ${source.label} autoplay=${stillPlaying} start=${nowTime.toFixed(1)}s (was ${start.toFixed(1)}s)`);
+  dbg(`native: open ${source.label} playing=${wantsPlayback()} start=${startedAt.toFixed(1)}s`);
   window.requestAnimationFrame(track);
   return true;
 }
@@ -392,34 +427,24 @@ async function closeNative(reason: CloseReason) {
   if (!video || reason === "video-changed") return;
   const seconds = closedAt > 0 ? closedAt : last.time;
   if (Number.isFinite(seconds) && seconds > 0) video.currentTime = seconds;
+  if (reason === "audio-changed") {
+    // The native player opens again at once with the other audio: do not let the web player play in between.
+    reopenPlaying = last.playing;
+    return;
+  }
   // Carry on in the page's own player if it was playing.
   if (last.playing) void video.play().catch(() => {});
 }
 
-/** Starts the native player for the open video when it is wanted and can be. */
 /**
- * Whether the page's video is really playing and settled. While it loads, or right after the app comes back
- * from the home screen, it can sit paused at 0 for a while; handing it over then would start the native
- * player from the beginning, paused, and nothing would float (iOS only floats a video that is playing).
+ * Starts the native player for the video that has just opened, as early as the page has its player on screen:
+ * before anything has played.
  */
-function isPlayingAndSettled(video: HTMLVideoElement): boolean {
-  return (
-    !video.paused &&
-    !video.ended &&
-    !video.seeking &&
-    video.readyState >= 3 &&
-    Number.isFinite(video.duration) &&
-    video.duration > 0 &&
-    video.currentTime > 0.3
-  );
-}
-
 async function maybeStart() {
   if (active || busy || !enabled() || document.visibilityState !== "visible") return;
   const videoId = currentVideoId();
   if (!videoId || attempted.has(videoId)) return;
-  const candidate = playerVideo();
-  if (!candidate || !currentFrame() || !isPlayingAndSettled(candidate)) return;
+  if (!playerVideo() || !currentFrame()) return;
   busy = true;
   attempted.add(videoId);
   try {
@@ -482,4 +507,7 @@ function refresh() {
 
 if (ON_IOS) {
   window.setInterval(refresh, 800);
+  // A video opening must be picked up before it plays: look as soon as the player changes, and often.
+  usePlayerStore.subscribe(() => void maybeStart());
+  window.setInterval(() => void maybeStart(), 100);
 }
