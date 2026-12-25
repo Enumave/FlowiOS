@@ -192,6 +192,37 @@ function describe(element: Element): string {
  * Gradients stay: they are the darkening behind the controls. Run again now and then, because React can
  * swap these elements.
  */
+/** What an element's own (inline) background looked like before the hole, to put back. */
+const heldBackgrounds = new Map<HTMLElement, { color: [string, string]; image: [string, string] }>();
+
+/**
+ * Takes an element's background away with inline `!important`, which beats every rule in the page's own
+ * stylesheets (a selector with more weight than ours cannot undo it). Set again on every pass, because
+ * React can rewrite an element's style.
+ */
+function clearBackground(element: HTMLElement) {
+  element.setAttribute(HOLE_ATTR, "");
+  const style = element.style;
+  if (!heldBackgrounds.has(element)) {
+    heldBackgrounds.set(element, {
+      color: [style.getPropertyValue("background-color"), style.getPropertyPriority("background-color")],
+      image: [style.getPropertyValue("background-image"), style.getPropertyPriority("background-image")],
+    });
+  }
+  style.setProperty("background-color", "transparent", "important");
+  style.setProperty("background-image", "none", "important");
+}
+
+function releaseBackgrounds() {
+  for (const [element, before] of heldBackgrounds) {
+    const put = (name: string, [value, priority]: [string, string]) =>
+      value ? element.style.setProperty(name, value, priority) : element.style.removeProperty(name);
+    put("background-color", before.color);
+    put("background-image", before.image);
+  }
+  heldBackgrounds.clear();
+}
+
 function applyHole(scanInside: boolean) {
   if (!document.getElementById(STYLE_ID)) {
     const style = document.createElement("style");
@@ -207,12 +238,13 @@ function applyHole(scanInside: boolean) {
   if (isMini()) {
     // Nothing to see through to: behind the mini player is another page, and its own box stays black.
     for (const element of document.querySelectorAll(`[${HOLE_ATTR}]`)) element.removeAttribute(HOLE_ATTR);
+    releaseBackgrounds();
     return;
   }
-  content?.setAttribute(HOLE_ATTR, "");
+  if (content) clearBackground(content);
   for (let element: HTMLElement | null = root; element; element = element.parentElement) {
     const style = getComputedStyle(element);
-    if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) element.setAttribute(HOLE_ATTR, "");
+    if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) clearBackground(element);
   }
   // While the video floats, the page covers the player on purpose, to say so.
   if (!scanInside || !content || isNativePlayerFloating()) return;
@@ -230,7 +262,7 @@ function applyHole(scanInside: boolean) {
     }
     const style = getComputedStyle(element);
     if (alphaOf(style.backgroundColor) >= COVER_AREA || style.backgroundImage.includes("url(")) {
-      element.setAttribute(HOLE_ATTR, "");
+      clearBackground(element);
       found.push(`clear ${describe(element)}`);
     }
   }
@@ -241,7 +273,29 @@ function applyHole(scanInside: boolean) {
   }
 }
 
+/** Writes to the log what paints over the middle of the player, and what the native view looks like. */
+function probeHole() {
+  const frame = currentFrame();
+  if (!frame) return;
+  const stack = document
+    .elementsFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2)
+    .filter((element) => element.id !== SWITCH_ID)
+    .map((element) => {
+      const style = getComputedStyle(element);
+      const bg = alphaOf(style.backgroundColor) > 0 ? ` bg=${style.backgroundColor}` : "";
+      const image = style.backgroundImage !== "none" ? " image" : "";
+      const opacity = Number(style.opacity) < 1 ? ` opacity=${style.opacity}` : "";
+      return `${describe(element)}${bg}${image}${opacity}`;
+    })
+    .slice(0, 8);
+  dbg(`native hole probe: over the player's middle, top first: ${stack.join(" > ")}`);
+  void invoke<string>("native_player_probe")
+    .then((line) => dbg(`native view: ${line}`))
+    .catch(() => {});
+}
+
 function removeHole() {
+  releaseBackgrounds();
   document.getElementById(STYLE_ID)?.remove();
   for (const element of document.querySelectorAll(`[${HOLE_ATTR}], [${COVER_ATTR}]`)) {
     element.removeAttribute(HOLE_ATTR);
@@ -321,6 +375,7 @@ async function openNative(videoId: string): Promise<boolean> {
     attempted.delete(videoId);
     return false;
   }
+  const pressedAt = performance.now();
   const settings = snapshotSettings(video);
   const wantsToPlay = reopenPlaying ?? settings.autoplay;
   reopenPlaying = null;
@@ -344,8 +399,10 @@ async function openNative(videoId: string): Promise<boolean> {
 
   let info: StreamInfo;
   let source: NativeSource | null;
+  let resolvedAt = pressedAt;
   try {
     info = await resolveStreamInfo(videoId);
+    resolvedAt = performance.now();
     if (currentVideoId() !== videoId) {
       giveBack("video-changed");
       return false;
@@ -396,7 +453,20 @@ async function openNative(videoId: string): Promise<boolean> {
     throw error;
   }
 
+  const openedAtMs = performance.now();
   markNativeOpened();
+  // How long each step took, from the video opening to the first picture moving.
+  video.addEventListener(
+    "playing",
+    () =>
+      dbg(
+        `native: timing resolve=${Math.round(resolvedAt - pressedAt)}ms open=${Math.round(openedAtMs - resolvedAt)}ms ` +
+          `first-play=${Math.round(performance.now() - openedAtMs)}ms total=${Math.round(performance.now() - pressedAt)}ms`,
+      ),
+    { once: true },
+  );
+  window.setTimeout(probeHole, 2000);
+  window.setTimeout(probeHole, 6000);
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
@@ -510,4 +580,14 @@ if (ON_IOS) {
   // A video opening must be picked up before it plays: look as soon as the player changes, and often.
   usePlayerStore.subscribe(() => void maybeStart());
   window.setInterval(() => void maybeStart(), 100);
+  // The moment the page's video starts to load or play, take it over: do not wait for the next look.
+  for (const type of ["loadstart", "play", "playing"]) {
+    document.addEventListener(
+      type,
+      (event) => {
+        if (event.target instanceof HTMLVideoElement && event.target.closest("#flow-player-root")) void maybeStart();
+      },
+      true,
+    );
+  }
 }
