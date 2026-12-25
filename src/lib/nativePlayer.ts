@@ -343,10 +343,17 @@ async function openNative(videoId: string): Promise<boolean> {
     await invoke("native_player_close").catch(() => {});
     return false;
   }
+  // Opening took a while (both files are read first). The page's video went on playing, or was paused, in the
+  // meantime: bring the native player to where it is now.
+  const nowTime = Number.isFinite(video.currentTime) ? video.currentTime : start;
+  const stillPlaying = !video.paused && !video.ended;
+  if (Math.abs(nowTime - start) > 0.4) void invoke("native_player_seek", { seconds: nowTime }).catch(() => {});
+  if (!stillPlaying && settings.autoplay) void invoke("native_player_pause").catch(() => {});
   // From here the page's video and audio elements answer for the native player, and the real ones are kept still.
   attachFacade(video, {
-    time: start,
+    time: nowTime,
     ...settings,
+    autoplay: stillPlaying,
     onFailed: (message) => {
       dbg(`native: failed: ${message}`);
       toast(`Native player failed (${message}); using the normal player.`);
@@ -366,7 +373,7 @@ async function openNative(videoId: string): Promise<boolean> {
   missingFrames = 0;
   frameCount = 0;
   applyHole(true);
-  dbg(`native: open ${source.label} autoplay=${settings.autoplay} start=${start.toFixed(1)}s`);
+  dbg(`native: open ${source.label} autoplay=${stillPlaying} start=${nowTime.toFixed(1)}s (was ${start.toFixed(1)}s)`);
   window.requestAnimationFrame(track);
   return true;
 }
@@ -390,11 +397,29 @@ async function closeNative(reason: CloseReason) {
 }
 
 /** Starts the native player for the open video when it is wanted and can be. */
+/**
+ * Whether the page's video is really playing and settled. While it loads, or right after the app comes back
+ * from the home screen, it can sit paused at 0 for a while; handing it over then would start the native
+ * player from the beginning, paused, and nothing would float (iOS only floats a video that is playing).
+ */
+function isPlayingAndSettled(video: HTMLVideoElement): boolean {
+  return (
+    !video.paused &&
+    !video.ended &&
+    !video.seeking &&
+    video.readyState >= 3 &&
+    Number.isFinite(video.duration) &&
+    video.duration > 0 &&
+    video.currentTime > 0.3
+  );
+}
+
 async function maybeStart() {
   if (active || busy || !enabled() || document.visibilityState !== "visible") return;
   const videoId = currentVideoId();
   if (!videoId || attempted.has(videoId)) return;
-  if (!playerVideo() || !currentFrame()) return;
+  const candidate = playerVideo();
+  if (!candidate || !currentFrame() || !isPlayingAndSettled(candidate)) return;
   busy = true;
   attempted.add(videoId);
   try {
