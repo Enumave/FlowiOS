@@ -84,6 +84,13 @@ type Facade = {
   audioVolume: number;
   audioMuted: boolean;
   announced: { waiting: boolean; playing: boolean; ended: boolean };
+  /**
+   * True from the moment the video opens until the native player has loaded it. The page's video already
+   * answers (it reports "loading", takes `play()` and a resume position), but nothing is sent to the native side.
+   */
+  pending: boolean;
+  /** A position the page asked for while pending (resuming where the person left off). */
+  pendingSeek: number | null;
   polling: boolean;
   timer: number;
   observer: MutationObserver | null;
@@ -243,10 +250,20 @@ function standInForVideo(current: Facade) {
       const total = duration(current);
       const target = Number.isFinite(total) ? clamp(value, 0, total) : Math.max(value, 0);
       const now = performance.now();
-      current.seek = { target, at: now };
       current.time = target;
       current.timeAt = now;
       current.announced.ended = false;
+      if (current.pending) {
+        // Not open yet: the position is applied when it is. The page still gets its seek events.
+        current.pendingSeek = target;
+        emit(current, "seeking");
+        window.setTimeout(() => {
+          emit(current, "seeked");
+          emit(current, "timeupdate");
+        }, 0);
+        return;
+      }
+      current.seek = { target, at: now };
       send("native_player_seek", { seconds: target });
       emit(current, "seeking");
       window.setTimeout(() => void poll(), 150);
@@ -258,6 +275,8 @@ function standInForVideo(current: Facade) {
   define(video, "seeking", { get: () => current.seek !== null });
   define(video, "readyState", {
     get: () => {
+      // Loading: not enough data to play yet, so the page shows its spinner instead of a frozen picture.
+      if (current.pending) return 2;
       if (!current.state) return realGet<number>(video, "readyState");
       if (!current.state.ready) return 0;
       return current.state.waiting ? 2 : 4;
@@ -467,7 +486,7 @@ function apply(current: Facade, state: NativeState) {
 
 async function poll() {
   const current = facade;
-  if (!current || current.polling) return;
+  if (!current || current.polling || current.pending) return;
   current.polling = true;
   try {
     const state = await invoke<NativeState | null>("native_player_state");
@@ -486,7 +505,7 @@ async function poll() {
 }
 
 /** Starts standing in for the page's video (and silencing its audio element) for the native player. */
-export function attachFacade(video: HTMLVideoElement, start: FacadeStart) {
+export function attachFacade(video: HTMLVideoElement, start: FacadeStart, options: { pending?: boolean } = {}) {
   detachFacade();
   const now = performance.now();
   const realDuration = realGet<number>(video, "duration");
@@ -507,6 +526,8 @@ export function attachFacade(video: HTMLVideoElement, start: FacadeStart) {
     audioVolume: start.volume,
     audioMuted: start.muted,
     announced: { waiting: false, playing: false, ended: false },
+    pending: options.pending === true,
+    pendingSeek: null,
     polling: false,
     timer: 0,
     observer: null,
@@ -520,6 +541,44 @@ export function attachFacade(video: HTMLVideoElement, start: FacadeStart) {
     current.observer = new MutationObserver(() => adoptElements(current));
     current.observer.observe(root, { childList: true, subtree: true });
   }
+  if (current.pending) {
+    // Loading: the page sees a video that is waiting for data.
+    current.announced.waiting = true;
+    emit(current, "waiting");
+    return;
+  }
+  current.timer = window.setInterval(() => void poll(), POLL_MS);
+  void poll();
+}
+
+/** Whether the page's video is standing in for a native player that has not opened yet. */
+export function isFacadePending(): boolean {
+  return facade?.pending ?? false;
+}
+
+/** Where the native player should start: the position the page asked for, or where the video was. */
+export function pendingStartTime(): number {
+  return facade ? (facade.pendingSeek ?? facade.time) : 0;
+}
+
+/** Whether the page wants the video playing right now (it pressed play, or autoplay). */
+export function wantsPlayback(): boolean {
+  return facade?.intent ?? false;
+}
+
+/** The native player has opened: apply what was asked meanwhile and start following it. */
+export function markNativeOpened() {
+  const current = facade;
+  if (!current || !current.pending) return;
+  current.pending = false;
+  const now = performance.now();
+  current.commandAt = now;
+  if (current.pendingSeek !== null) {
+    current.seek = { target: current.pendingSeek, at: now };
+    send("native_player_seek", { seconds: current.pendingSeek });
+    current.pendingSeek = null;
+  }
+  send(current.intent ? "native_player_play" : "native_player_pause");
   current.timer = window.setInterval(() => void poll(), POLL_MS);
   void poll();
 }
