@@ -5,7 +5,7 @@ import { usePlayerStore } from "../store/usePlayerStore";
 import { getSettingValue } from "../store/useAppSettingsStore";
 import { dbg, playerVideo } from "./nativePip";
 import { pickNativeSource, type NativeSource } from "./nativeSource";
-import { attachFacade, detachFacade, isFacadePending, isNativePlayerFloating, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
+import { attachFacade, detachFacade, isFacadePending, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
 import { SETTINGS } from "./settings/schema";
 import { resolveStreamInfo } from "./streamResolution";
 import type { StreamInfo, StreamVariant } from "../types/video";
@@ -322,8 +322,7 @@ function applyHole(scanInside: boolean) {
     else showPageBehind();
     clearBehind(frameElement);
   }
-  // While the video floats, the page covers the player on purpose, to say so.
-  if (!scanInside || !content || isNativePlayerFloating()) return;
+  if (!scanInside || !content) return;
   const box = content.getBoundingClientRect();
   const boxArea = box.width * box.height;
   const found: string[] = [];
