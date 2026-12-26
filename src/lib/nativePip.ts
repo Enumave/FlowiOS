@@ -1,30 +1,26 @@
 import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
-import { usePlayerStore } from "../store/usePlayerStore";
-import { getSettingValue } from "../store/useAppSettingsStore";
-import { dbg, playerVideo } from "./nativePip";
-import { pickNativeSource, type NativeSource } from "./nativeSource";
-import { attachFacade, detachFacade, isFacadePending, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
-import { SETTINGS } from "./settings/schema";
-import { resolveStreamInfo } from "./streamResolution";
-import type { StreamInfo, StreamVariant } from "../types/video";
+// TEMPORARY (see pipDebug.ts): remove this line and the file to drop the on-screen log.
+import "./pipDebug";
+// The native AVPlayer, which floats by itself when the app is left (see nativePlayer.ts).
+import "./nativePlayer";
+import { isNativePlayerActive, isNativePlayerFloating, nativePlayerPipDiagnosis } from "./nativeVideoFacade";
+
+/** Writes to the temporary on-screen log, if it is there. */
+export function dbg(message: string) {
+  (window as unknown as { __flowPipDebug?: (text: string) => void }).__flowPipDebug?.(message);
+}
 
 /**
- * The native player (src-tauri/src/ios_player.rs). When a video opens, its picture is drawn by a native
- * AVPlayer BEHIND the web view, which is made see-through where the player is, so that a swipe up out of the
- * app floats the video by itself, as a web `<video>` cannot. The page's own controls, gestures and subtitles
- * stay on top and drive it through a stand-in for the `<video>` element (nativeVideoFacade.ts).
+ * iOS's own Picture in Picture, driven through WebKit's presentation modes. The system provides the
+ * floating window, its play/pause and skip buttons and its return-to-app button, so the app builds
+ * no window of its own: it only hands the `<video>` over and learns when it comes back.
  *
- * It starts by itself for every video it can play: an H.264 MP4 (AVPlayer cannot read VP9 or AV1 from
- * YouTube's WebM), on its own if it carries sound, otherwise joined to the AAC audio file. For any other
- * video, or if the native player does not start or fails, the page's own player carries on as before, and
- * the web Picture in Picture path in nativePip.ts applies.
- *
- * The in-app mini player floats over other pages, which would hide a picture behind the web view, so there the
- * native picture goes in front of it instead, with openings where the mini player's buttons are.
- *
- * A small switch, bottom right while a video is open, turns it off and on (kept across launches).
+ * iOS does not offer the standard `requestPictureInPicture()` and does not send the standard
+ * `enterpictureinpicture` events; it has `webkitSetPresentationMode("picture-in-picture")` and
+ * `webkitpresentationmodechanged`. WebKit only starts it from a user gesture, so these have to be
+ * called from the tap that asked for it.
  */
 const ON_IOS = (() => {
   try {
@@ -34,636 +30,285 @@ const ON_IOS = (() => {
   }
 })();
 
-const SWITCH_ID = "flow-native-player-switch";
-const STYLE_ID = "flow-native-player-hole";
-const HOLE_ATTR = "data-flow-native-hole";
-const COVER_ATTR = "data-flow-native-cover";
-const SETTING_KEY = "flow.nativePlayer";
-/** Frames the player may be missing from the page before the native one is closed (about 0.7 s). */
-const MISSING_FRAMES = 40;
-/** How long the native player has to load the video before the page's own player takes over again. */
-const START_TIMEOUT_MS = 9000;
-/** An element this much of the player's box, painting a solid background or an image, hides the picture. */
-const COVER_AREA = 0.85;
-const COVER_SCAN_FRAMES = 30;
-/** How often to look whether something in the page (a dialog, a menu) lies over the mini player. */
-const OVERLAY_SCAN_FRAMES = 6;
-/** How long the native side has to build its player from the two files before giving up. */
-const OPEN_TIMEOUT_MS = 30000;
+const PICTURE_IN_PICTURE = "picture-in-picture";
+/** WebKit starts the window asynchronously; if the mode has not changed by then, it refused. */
+const START_CONFIRM_MS = 1500;
 
-type Box = { x: number; y: number; width: number; height: number };
-type Frame = Box & {
-  radius: number;
-  /** In front of the web view rather than behind it. */
-  onTop: boolean;
-  /** Round openings in a picture that is in front, from its top left. */
-  cutouts: Box[];
+type PresentationVideo = HTMLVideoElement & {
+  webkitSupportsPresentationMode?: (mode: string) => boolean;
+  webkitSetPresentationMode?: (mode: string) => void;
+  webkitPresentationMode?: string;
 };
-type CloseReason = "audio-changed" | "user" | "video-changed" | "failed" | "gone";
 
-let active = false;
-let busy = false;
-let switchButton: HTMLButtonElement | null = null;
-let openedVideoId: string | null = null;
-let openedAt = 0;
-let openedQuality = "";
-let openedInfo: StreamInfo | null = null;
-let openedAudioUrl: string | null = null;
-let miniCovered = false;
-let lastFrameKey = "";
-let missingFrames = 0;
-let frameCount = 0;
-let lastCoverReport = "";
-/** When the native player reopens (other audio), whether it should carry on playing. */
-let reopenPlaying: boolean | null = null;
-/** Videos the native player has already been tried on this launch: a failure is not retried in a loop. */
-const attempted = new Set<string>();
-
-function enabled(): boolean {
-  try {
-    return localStorage.getItem(SETTING_KEY) !== "off";
-  } catch {
-    return true;
-  }
-}
-
-function setEnabled(on: boolean) {
-  try {
-    localStorage.setItem(SETTING_KEY, on ? "on" : "off");
-  } catch {
-    // Not kept this time.
-  }
-}
-
-function playerRoot(): HTMLElement | null {
-  return document.getElementById("flow-player-root");
-}
-
-function playerContent(): HTMLElement | null {
-  return playerRoot()?.querySelector<HTMLElement>("[data-player-content]") ?? null;
-}
-
-function currentVideoId(): string | null {
-  return usePlayerStore.getState().currentVideo?.id ?? null;
-}
-
-/** The address of the sound the page's player has picked, when it plays sound from a file of its own. */
-function menuAudioUrl(): string | null {
-  return playerRoot()?.querySelector("audio")?.getAttribute("src") ?? null;
-}
-
-function pickSource(info: StreamInfo): NativeSource | null {
-  return pickNativeSource(info, getSettingValue(SETTINGS.PREFERRED_AUDIO_LANGUAGE) || "original", menuAudioUrl());
-}
-
-/** Whether the player is the small floating one inside the app, over other pages. */
-function isMini(): boolean {
-  const { videoPlayerMode, isVideoFullscreen } = usePlayerStore.getState();
-  return videoPlayerMode === "pip" && !isVideoFullscreen;
-}
-
-function describeVariants(variants: StreamVariant[]): string {
-  return variants
-    .slice(0, 6)
-    .map((variant) => `${variant.qualityLabel} ${variant.mimeType ?? "?"} audio=${variant.hasAudio}`)
-    .join(" | ");
-}
-
-function isClear(color: string): boolean {
-  return color === "transparent" || /^rgba\(\s*\d+,\s*\d+,\s*\d+,\s*0\s*\)$/.test(color);
-}
-
-/** The opacity of a CSS colour, 0 to 1. */
-function alphaOf(color: string): number {
-  if (isClear(color)) return 0;
-  const match = /rgba\(\s*\d+,\s*\d+,\s*\d+,\s*([\d.]+)\s*\)/.exec(color);
-  return match ? Number(match[1]) : 1;
-}
-
-/** The page's own background as red, green, blue from 0 to 1, for what shows around the hole. */
-function pageBackdrop(): [number, number, number] {
-  for (const element of [document.body, document.documentElement]) {
-    const color = getComputedStyle(element).backgroundColor;
-    const match = /rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)/.exec(color);
-    if (match && alphaOf(color) > 0.5) return [Number(match[1]) / 255, Number(match[2]) / 255, Number(match[3]) / 255];
-  }
-  return [0, 0, 0];
-}
-
-/** Where the player is on the page. The content box is the one that clips the picture. */
-function currentFrame(): Frame | null {
-  const content = playerContent();
-  if (!content) return null;
-  const rect = content.getBoundingClientRect();
-  if (rect.width < 1 || rect.height < 1) return null;
-  const box = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
-  if (!isMini() || miniCovered) return { ...box, radius: cornerRadius(content), onTop: false, cutouts: [] };
-  const outer = content.closest("[data-flow-player-frame]");
-  const cutouts = [...content.querySelectorAll("[data-mini-controls] button")].map((button) => {
-    const at = button.getBoundingClientRect();
-    return { x: at.left - rect.left, y: at.top - rect.top, width: at.width, height: at.height };
+// WebKit offers PiP for a web view's video only while the app's audio session is "playback" (and the
+// app declares the audio background mode). Nothing else here sets it up, so it is set once, here, as
+// soon as the player code is loaded; the session is not activated, so other apps' audio is not cut.
+if (ON_IOS) {
+  invoke("configure_audio_session").catch(() => {
+    // Only iOS builds carry this command.
   });
-  return { ...box, radius: Math.max(cornerRadius(content), outer ? cornerRadius(outer) : 0), onTop: true, cutouts };
 }
 
-function cornerRadius(element: Element): number {
-  return Number.parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0;
+/** True on iOS, where the PiP button belongs whether or not WebKit will accept a given video. */
+export function nativePipPlatform(): boolean {
+  return ON_IOS;
 }
 
-/** Whether something else in the page lies over the middle of the player. */
-function isCoveredByPage(): boolean {
-  const content = playerContent();
-  const frame = content?.closest("[data-flow-player-frame]");
-  if (!content || !frame) return false;
-  const rect = content.getBoundingClientRect();
-  const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-  return top !== null && !frame.contains(top);
-}
-
-function describe(element: Element): string {
-  const classes = typeof element.className === "string" ? element.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
-  return `${element.tagName.toLowerCase()}${classes ? `.${classes}` : ""}`;
-}
-
-/**
- * Makes a hole in the page where the player is, so that the native picture behind the web view shows
- * through: the player's own box, every element around it that paints a background, and anything inside the
- * box that covers it with a solid colour or an image (a poster, a frame-hold canvas, a loading backdrop).
- * Gradients stay: they are the darkening behind the controls. Run again now and then, because React can
- * swap these elements.
- */
-/** What an element's own (inline) background looked like before the hole, to put back. */
-const heldBackgrounds = new Map<HTMLElement, { color: [string, string]; image: [string, string] }>();
-
-/**
- * Takes an element's background away with inline `!important`, which beats every rule in the page's own
- * stylesheets (a selector with more weight than ours cannot undo it). Set again on every pass, because
- * React can rewrite an element's style.
- */
-function clearBackground(element: HTMLElement) {
-  element.setAttribute(HOLE_ATTR, "");
-  const style = element.style;
-  if (!heldBackgrounds.has(element)) {
-    heldBackgrounds.set(element, {
-      color: [style.getPropertyValue("background-color"), style.getPropertyPriority("background-color")],
-      image: [style.getPropertyValue("background-image"), style.getPropertyPriority("background-image")],
-    });
-  }
-  style.setProperty("background-color", "transparent", "important");
-  style.setProperty("background-image", "none", "important");
-}
-
-function releaseBackgrounds() {
-  for (const [element, before] of heldBackgrounds) {
-    const put = (name: string, [value, priority]: [string, string]) =>
-      value ? element.style.setProperty(name, value, priority) : element.style.removeProperty(name);
-    put("background-color", before.color);
-    put("background-image", before.image);
-  }
-  heldBackgrounds.clear();
-}
-
-/** The box that holds the whole player. It floats over the page, it is not inside the part it covers. */
-function playerFrame(): HTMLElement | null {
-  const root = playerRoot();
-  return root?.closest<HTMLElement>("[data-flow-player-frame]") ?? root;
-}
-
-/**
- * Clears what lies UNDER the player. The player floats over the page, so clearing its own backgrounds and its
- * parents' is not enough: the watch page keeps a black placeholder box in the same spot, and that box was what
- * showed through the hole instead of the video.
- */
-function clearBehind(frameElement: HTMLElement) {
-  const box = frameElement.getBoundingClientRect();
-  if (box.width < 1 || box.height < 1) return;
-  const spots = [0.02, 0.25, 0.5, 0.75, 0.98];
-  for (const across of spots) {
-    for (const down of spots) {
-      // Listed from the top: whatever comes after the player's own elements is behind it.
-      let belowPlayer = false;
-      for (const element of document.elementsFromPoint(box.left + box.width * across, box.top + box.height * down)) {
-        if (frameElement.contains(element)) {
-          belowPlayer = true;
-          continue;
-        }
-        if (!belowPlayer) continue;
-        if (element.matches("img, canvas, video, svg, picture, iframe")) {
-          element.setAttribute(COVER_ATTR, "");
-        } else if (element instanceof HTMLElement) {
-          const style = getComputedStyle(element);
-          if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) clearBackground(element);
-        }
-      }
-    }
-  }
-}
-
-/** Page parts hidden while the player fills the screen, with what their own `visibility` was. */
-const heldHidden = new Map<HTMLElement, [string, string]>();
-
-/** Menus, dialogs, toasts and the log sit above the player and must stay. */
-function isAbovePlayer(element: HTMLElement): boolean {
-  if (element.id === SWITCH_ID) return true;
-  if (Number.parseInt(getComputedStyle(element).zIndex, 10) >= 300) return true;
-  const overlay = '[role="dialog"], [role="menu"], [role="listbox"], [role="alert"], [role="status"]';
-  return element.matches(overlay) || element.querySelector(overlay) !== null;
-}
-
-/**
- * Fullscreen: the whole page is under the player, text and all, and a see-through player would show it
- * instead of the video. Hide every part of the page that is not the player or above it.
- */
-function hidePageBehind(frameElement: HTMLElement) {
-  for (let node: HTMLElement = frameElement; node.parentElement && node !== document.body; node = node.parentElement) {
-    for (const sibling of node.parentElement.children) {
-      if (sibling === node || !(sibling instanceof HTMLElement) || heldHidden.has(sibling) || isAbovePlayer(sibling)) continue;
-      heldHidden.set(sibling, [sibling.style.getPropertyValue("visibility"), sibling.style.getPropertyPriority("visibility")]);
-      sibling.style.setProperty("visibility", "hidden", "important");
-    }
-  }
-}
-
-function showPageBehind() {
-  for (const [element, [value, priority]] of heldHidden) {
-    if (value) element.style.setProperty("visibility", value, priority);
-    else element.style.removeProperty("visibility");
-  }
-  heldHidden.clear();
-}
-
-function applyHole(scanInside: boolean) {
-  if (!document.getElementById(STYLE_ID)) {
-    const style = document.createElement("style");
-    style.id = STYLE_ID;
-    style.textContent =
-      `[${HOLE_ATTR}]{background:transparent !important;background-image:none !important}` +
-      `[${COVER_ATTR}]{opacity:0 !important}` +
-      "#flow-player-root video{opacity:0 !important}";
-    document.head.appendChild(style);
-  }
-  const root = playerRoot();
-  const content = playerContent();
-  if (isMini()) {
-    // Nothing to see through to: behind the mini player is another page, and its own box stays black.
-    for (const element of document.querySelectorAll(`[${HOLE_ATTR}]`)) element.removeAttribute(HOLE_ATTR);
-    releaseBackgrounds();
-    showPageBehind();
-    return;
-  }
-  if (content) clearBackground(content);
-  for (let element: HTMLElement | null = root; element; element = element.parentElement) {
-    const style = getComputedStyle(element);
-    if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) clearBackground(element);
-  }
-  const frameElement = playerFrame();
-  if (frameElement) {
-    if (usePlayerStore.getState().isVideoFullscreen) hidePageBehind(frameElement);
-    else showPageBehind();
-    clearBehind(frameElement);
-  }
-  if (!scanInside || !content) return;
-  const box = content.getBoundingClientRect();
-  const boxArea = box.width * box.height;
-  const found: string[] = [];
-  for (const element of content.querySelectorAll<HTMLElement>("*")) {
-    if (element instanceof HTMLVideoElement || element.id === SWITCH_ID) continue;
-    const rect = element.getBoundingClientRect();
-    if (rect.width * rect.height < boxArea * COVER_AREA) continue;
-    if (element instanceof HTMLImageElement || element instanceof HTMLCanvasElement) {
-      element.setAttribute(COVER_ATTR, "");
-      found.push(`hide ${describe(element)}`);
-      continue;
-    }
-    const style = getComputedStyle(element);
-    if (alphaOf(style.backgroundColor) >= COVER_AREA || style.backgroundImage.includes("url(")) {
-      clearBackground(element);
-      found.push(`clear ${describe(element)}`);
-    }
-  }
-  const report = found.join(", ");
-  if (report !== lastCoverReport) {
-    lastCoverReport = report;
-    dbg(`native hole: ${report || "nothing inside the player covers it"}`);
-  }
-}
-
-/** Writes to the log what paints over the middle of the player, and what the native view looks like. */
-function probeHole() {
-  const frame = currentFrame();
-  if (!frame) return;
-  const stack = document
-    .elementsFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2)
-    .filter((element) => element.id !== SWITCH_ID)
-    .map((element) => {
-      const style = getComputedStyle(element);
-      const bg = alphaOf(style.backgroundColor) > 0 ? ` bg=${style.backgroundColor}` : "";
-      const image = style.backgroundImage !== "none" ? " image" : "";
-      const opacity = Number(style.opacity) < 1 ? ` opacity=${style.opacity}` : "";
-      return `${describe(element)}${bg}${image}${opacity}`;
-    })
-    .slice(0, 8);
-  dbg(`native hole probe: over the player's middle, top first: ${stack.join(" > ")}`);
-  void invoke<string>("native_player_probe")
-    .then((line) => dbg(`native view: ${line}`))
-    .catch(() => {});
-}
-
-function removeHole() {
-  releaseBackgrounds();
-  showPageBehind();
-  document.getElementById(STYLE_ID)?.remove();
-  for (const element of document.querySelectorAll(`[${HOLE_ATTR}], [${COVER_ATTR}]`)) {
-    element.removeAttribute(HOLE_ATTR);
-    element.removeAttribute(COVER_ATTR);
-  }
-  lastCoverReport = "";
-}
-
-/** Keeps the native picture where the page's player is, and closes it when the page's player goes. */
-function track() {
-  if (!active) return;
-  frameCount += 1;
-  if (currentVideoId() !== openedVideoId) {
-    void closeNative("video-changed");
-    return;
-  }
-  if (!isNativePlayerReady() && performance.now() - openedAt > START_TIMEOUT_MS) {
-    dbg("native: did not load in time, back to the web player");
-    toast("Native player did not start; using the normal player.");
-    void closeNative("failed");
-    return;
-  }
-  if (openedInfo && frameCount % COVER_SCAN_FRAMES === 0) {
-    const wanted = pickSource(openedInfo);
-    if (wanted && wanted.audioUrl !== openedAudioUrl) {
-      attempted.delete(openedVideoId ?? "");
-      void closeNative("audio-changed");
-      return;
-    }
-  }
-  if (frameCount % OVERLAY_SCAN_FRAMES === 0) miniCovered = isMini() && isCoveredByPage();
-  const frame = currentFrame();
-  if (!frame) {
-    missingFrames += 1;
-    if (missingFrames > MISSING_FRAMES) {
-      void closeNative("gone");
-      return;
-    }
-  } else {
-    missingFrames = 0;
-    const key = JSON.stringify(frame, (_, value) => (typeof value === "number" ? value.toFixed(1) : value));
-    if (key !== lastFrameKey) {
-      lastFrameKey = key;
-      void invoke("native_player_set_frame", { frame }).catch(() => {});
-    }
-    if (frameCount % COVER_SCAN_FRAMES === 0) applyHole(true);
-    else if (frameCount % 10 === 0) applyHole(false);
-  }
-  window.requestAnimationFrame(track);
-}
-
-function toast(message: string) {
-  useUiStore.getState().showToast({ variant: "error", message, durationMs: 6000 });
-}
-
-/** Hands the page's video back to the web player (it was only standing in), where it had got to. */
-function giveBack(reason: "video-changed" | "no-source" | "failed") {
-  const last = detachFacade();
-  const video = playerVideo();
-  // A different video has its own state, and the next one is picked up straight away.
-  if (!video || reason === "video-changed") return;
-  if (Number.isFinite(last.time) && last.time > 0.3) video.currentTime = last.time;
-  if (last.playing) void video.play().catch(() => {});
-}
-
-/**
- * Makes the native player the player for the video that has just opened. The page's video stands in for it
- * from this very moment, showing "loading", so the web player never plays and there is nothing to hand over
- * later. The native player opens (a second or two: it reads the video and audio files first) and starts at
- * the resume position, playing if the page wanted it to.
- */
-async function openNative(videoId: string): Promise<boolean> {
-  const video = playerVideo();
-  const firstFrame = currentFrame();
-  if (!video || !firstFrame) {
-    dbg("native: the player is not on the page yet");
-    attempted.delete(videoId);
-    return false;
-  }
-  const pressedAt = performance.now();
-  const settings = snapshotSettings(video);
-  const wantsToPlay = reopenPlaying ?? settings.autoplay;
-  reopenPlaying = null;
-  const startedAt = Number.isFinite(video.currentTime) ? video.currentTime : 0;
-  attachFacade(
-    video,
-    {
-      time: startedAt,
-      ...settings,
-      autoplay: wantsToPlay,
-      onFailed: (message) => {
-        dbg(`native: failed: ${message}`);
-        toast(`Native player failed (${message}); using the normal player.`);
-        void closeNative("failed");
-      },
-      onGone: () => void closeNative("gone"),
-      onNote: (note) => dbg(`native pip: ${note}`),
-    },
-    { pending: true },
+/** Whether this web view has WebKit's presentation-mode API at all. */
+export function nativePipAvailable(): boolean {
+  return (
+    ON_IOS && typeof HTMLVideoElement !== "undefined" && "webkitSetPresentationMode" in HTMLVideoElement.prototype
   );
+}
 
-  let info: StreamInfo;
-  let source: NativeSource | null;
-  let resolvedAt = pressedAt;
+/** Whether the video is in the floating window now. */
+export function nativePipActive(video: HTMLVideoElement): boolean {
+  if (isNativePlayerActive()) return isNativePlayerFloating();
+  return (video as PresentationVideo).webkitPresentationMode === PICTURE_IN_PICTURE;
+}
+
+/** The facts that decide whether WebKit accepts the video, as one short line to show when it does not. */
+export function nativePipDiagnosis(video: HTMLVideoElement): string {
+  if (isNativePlayerActive()) return nativePlayerPipDiagnosis();
+  const target = video as PresentationVideo & { disablePictureInPicture?: boolean };
+  let supports: string;
   try {
-    info = await resolveStreamInfo(videoId);
-    resolvedAt = performance.now();
-    if (currentVideoId() !== videoId) {
-      giveBack("video-changed");
-      return false;
-    }
-    source = pickSource(info);
-    if (!source) {
-      dbg(
-        `native: no H.264 MP4 with AAC audio in the wanted language, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
-          ` | audio: ${(info.audioTracks ?? []).map((track) => `${track.languageCode ?? "?"} ${track.mimeType ?? "?"}`).join(", ") || "none"}`,
-      );
-      giveBack("no-source");
-      return false;
-    }
-    const start = pendingStartTime();
-    const frame = currentFrame() ?? firstFrame;
-    const backdrop = pageBackdrop();
-    // Joining the video to its audio reads both files' headers first; do not wait for ever.
-    let timer = 0;
-    try {
-      await Promise.race([
-        invoke("native_player_open", {
-          url: source.url,
-          audioUrl: source.audioUrl,
-          start,
-          frame,
-          backdrop,
-          settings: { ...settings, autoplay: wantsPlayback() },
-        }),
-        new Promise<never>((_, reject) => {
-          timer = window.setTimeout(() => reject(new Error("the native player took too long to load the video")), OPEN_TIMEOUT_MS);
-        }),
-      ]);
-    } catch (error) {
-      // Makes a late finish of the open stand down.
-      void invoke("native_player_close").catch(() => {});
-      throw error;
-    } finally {
-      window.clearTimeout(timer);
-    }
-    if (currentVideoId() !== videoId || !isFacadePending()) {
-      await invoke("native_player_close").catch(() => {});
-      giveBack("video-changed");
-      return false;
-    }
-  } catch (error) {
-    toast(`Native player could not start (${String(error)}); using the normal player.`);
-    giveBack("failed");
-    throw error;
+    supports =
+      typeof target.webkitSupportsPresentationMode === "function"
+        ? String(target.webkitSupportsPresentationMode(PICTURE_IN_PICTURE))
+        : "n/a";
+  } catch {
+    supports = "error";
   }
+  return [
+    `api=${typeof target.webkitSetPresentationMode === "function"}`,
+    `supports=${supports}`,
+    `mode=${target.webkitPresentationMode ?? "n/a"}`,
+    `ready=${target.readyState}`,
+    `size=${target.videoWidth}x${target.videoHeight}`,
+    `paused=${target.paused}`,
+    `disabled=${Boolean(target.disablePictureInPicture)}`,
+  ].join(" ");
+}
 
-  const openedAtMs = performance.now();
-  markNativeOpened();
-  // How long each step took, from the video opening to the first picture moving.
+export type NativePipResult = { ok: true; action: "entered" | "exited" } | { ok: false; reason: string };
+
+function floatNativePlayer(on: boolean) {
+  invoke("native_player_set_pip", { on }).catch((error) => dbg(`native pip: button: ${String(error)}`));
+}
+
+/**
+ * Sends the video to Picture in Picture, or back into the page if it is there already. When it cannot,
+ * it says why, so the caller can show that rather than doing nothing.
+ */
+export function toggleNativePip(video: HTMLVideoElement): NativePipResult {
+  // The page's video is only a stand-in then: the native player is what floats.
+  if (isNativePlayerActive()) {
+    const floating = isNativePlayerFloating();
+    floatNativePlayer(!floating);
+    return { ok: true, action: floating ? "exited" : "entered" };
+  }
+  if (!nativePipAvailable()) return { ok: false, reason: `no presentation-mode API (${nativePipDiagnosis(video)})` };
+  const target = video as PresentationVideo;
+  try {
+    if (target.webkitPresentationMode === PICTURE_IN_PICTURE) {
+      target.webkitSetPresentationMode?.("inline");
+      return { ok: true, action: "exited" };
+    }
+    if (target.webkitSupportsPresentationMode && !target.webkitSupportsPresentationMode(PICTURE_IN_PICTURE)) {
+      return { ok: false, reason: `WebKit says this video cannot (${nativePipDiagnosis(video)})` };
+    }
+    target.webkitSetPresentationMode?.(PICTURE_IN_PICTURE);
+    return { ok: true, action: "entered" };
+  } catch (error) {
+    return { ok: false, reason: `${String(error)} (${nativePipDiagnosis(video)})` };
+  }
+}
+
+/**
+ * Calls `onFailed` with the diagnosis if the window has not appeared a moment after it was asked for.
+ * WebKit can accept the request and then refuse it, silently, for a reason (a user gesture it did
+ * not recognise, an audio session that is not "playback") that only shows up as the mode not changing.
+ */
+export function watchNativePipStart(video: HTMLVideoElement, onFailed: (diagnosis: string) => void) {
+  window.setTimeout(() => {
+    if (!nativePipActive(video)) onFailed(nativePipDiagnosis(video));
+  }, START_CONFIRM_MS);
+}
+
+/** Brings the video back from the floating window into the page. */
+export function exitNativePip(video: HTMLVideoElement) {
+  if (isNativePlayerActive()) {
+    floatNativePlayer(false);
+    return;
+  }
+  try {
+    (video as PresentationVideo).webkitSetPresentationMode?.("inline");
+  } catch {
+    // Already back, or never left.
+  }
+}
+
+/** Sends the video to Picture in Picture, never back: for callers that must not toggle. */
+export function enterNativePip(video: HTMLVideoElement): NativePipResult {
+  if (nativePipActive(video)) return { ok: true, action: "entered" };
+  return toggleNativePip(video);
+}
+
+// ---- Picture in Picture when the app is left ------------------------------------------------------
+//
+// Swiping up on the home bar to leave the app starts PiP by itself only for native fullscreen video, and this
+// app's fullscreen is a layout of its own. So nothing here watches the person's finger: the app side
+// (ios_chrome.rs) listens to iOS's own notices that the app is leaving, runs `window.__flowAutoPip` the moment
+// the app is about to leave the foreground (while PiP can still be started), and the handler below starts
+// it for the video that is playing, and asks again if iOS lets it fall back. WebKit only starts PiP from a user gesture; script the
+// app runs through the web view is treated as one, which this relies on, and when it does not hold,
+// the next time the app is opened says so rather than leaving a swipe that silently did nothing.
+
+/** The one video in the player. */
+export function playerVideo(): HTMLVideoElement | null {
+  return document.querySelector<HTMLVideoElement>("#flow-player-root video");
+}
+
+type AutoPipAttempt = { at: number; diagnosis: string; entered: boolean };
+let lastAutoPipAttempt: AutoPipAttempt | null = null;
+/** Whether the app really went to the background since the last attempt, not just paused for Control Center. */
+let leftForBackground = false;
+/**
+ * Set only by the resign attempt that is under way. Without it, an attempt left over from an earlier
+ * Control Center peek (lastAutoPipAttempt is only cleared when the page becomes visible again, which a peek
+ * never does) made the next "app is active" close a window that a swipe had started on purpose.
+ */
+let exitWhenActive = false;
+/** The app is being left right now (it resigned and has not become active again). */
+let resigning = false;
+/**
+ * When leaving the app last asked for PiP, and how many times it has been asked again since. iOS can start the
+ * floating window and then drop it again if the app is taken away before the window finished opening.
+ */
+let leaveAskedAt = 0;
+let leaveRetries = 0;
+const LEAVE_RETRY_WINDOW_MS = 2500;
+const LEAVE_MAX_RETRIES = 3;
+/** Pauses between asking again while the app is still being left, in milliseconds after the first ask. */
+const LEAVE_REASK_AT_MS = [150, 450, 900];
+
+function autoPipOnLeave() {
+  dbg(`LIFECYCLE willResignActive -> autoPipOnLeave native=${isNativePlayerActive()}`);
+  // The native player is what floats then; asking the stand-in video as well would fight it.
+  if (isNativePlayerActive()) return;
+  resigning = true;
+  exitWhenActive = false;
+  const video = playerVideo();
+  dbg(
+    video
+      ? `  video paused=${video.paused} ended=${video.ended} ready=${video.readyState} mode=${(video as PresentationVideo).webkitPresentationMode}`
+      : "  no video",
+  );
+  // Only for a video that is playing and showing, and not one that is already floating.
+  if (!video || video.paused || video.ended || video.readyState < 2 || nativePipActive(video)) return;
+  const attempt: AutoPipAttempt = { at: Date.now(), diagnosis: "", entered: false };
+  dbg("  resign path asks for PiP");
+  lastAutoPipAttempt = attempt;
+  leftForBackground = false;
+  exitWhenActive = true;
   video.addEventListener(
-    "playing",
-    () =>
-      dbg(
-        `native: timing resolve=${Math.round(resolvedAt - pressedAt)}ms open=${Math.round(openedAtMs - resolvedAt)}ms ` +
-          `first-play=${Math.round(performance.now() - openedAtMs)}ms total=${Math.round(performance.now() - pressedAt)}ms`,
-      ),
-    { once: true },
+    "webkitpresentationmodechanged",
+    () => {
+      if (nativePipActive(video)) attempt.entered = true;
+    },
+    { once: false },
   );
-  window.setTimeout(probeHole, 2000);
-  window.setTimeout(probeHole, 6000);
-  active = true;
-  openedVideoId = videoId;
-  openedAt = performance.now();
-  openedQuality = source.label;
-  openedInfo = info;
-  openedAudioUrl = source.audioUrl;
-  miniCovered = false;
-  lastFrameKey = "";
-  missingFrames = 0;
-  frameCount = 0;
-  applyHole(true);
-  dbg(`native: open ${source.label} playing=${wantsPlayback()} start=${startedAt.toFixed(1)}s`);
-  window.requestAnimationFrame(track);
-  return true;
+  leaveAskedAt = Date.now();
+  leaveRetries = 0;
+  const result = enterNativePip(video);
+  attempt.diagnosis = result.ok ? nativePipDiagnosis(video) : result.reason;
+  dbg(`  resign result ok=${result.ok} ${result.ok ? "" : result.reason}`);
+  // The window takes a moment to open; if it has not by these times and the app is still being left, ask again.
+  for (const delay of LEAVE_REASK_AT_MS) {
+    window.setTimeout(() => askAgainWhileLeaving(video, `+${delay}ms`), delay);
+  }
 }
 
-async function closeNative(reason: CloseReason) {
-  if (!active) return;
-  active = false;
-  removeHole();
-  openedVideoId = null;
-  openedInfo = null;
-  const last = detachFacade();
-  const closedAt = await invoke<number>("native_player_close").catch(() => 0);
-  dbg(`native: closed (${reason}) at ${(closedAt || last.time).toFixed(1)}s`);
-  const video = playerVideo();
-  // A different video has its own element state; leave it alone.
-  if (!video || reason === "video-changed") return;
-  const seconds = closedAt > 0 ? closedAt : last.time;
-  if (Number.isFinite(seconds) && seconds > 0) video.currentTime = seconds;
-  if (reason === "audio-changed") {
-    // The native player opens again at once with the other audio: do not let the web player play in between.
-    reopenPlaying = last.playing;
-    return;
-  }
-  // Carry on in the page's own player if it was playing.
-  if (last.playing) void video.play().catch(() => {});
+/** Asks for PiP again if the app is still being left and the window is not up. */
+function askAgainWhileLeaving(video: HTMLVideoElement, when: string) {
+  if (!resigning || nativePipActive(video) || video.paused || video.ended) return;
+  if (Date.now() - leaveAskedAt > LEAVE_RETRY_WINDOW_MS || leaveRetries >= LEAVE_MAX_RETRIES) return;
+  leaveRetries += 1;
+  const result = enterNativePip(video);
+  dbg(`  ask again ${when} (#${leaveRetries}) ok=${result.ok} ${result.ok ? "" : result.reason} mode=${(video as PresentationVideo).webkitPresentationMode}`);
 }
 
 /**
- * Starts the native player for the video that has just opened, as early as the page has its player on screen:
- * before anything has played.
+ * Control Center and the notification shade also make the app resign, and starting PiP for those
+ * would leave a floating window over an app that was never left. When the app is active again
+ * without having gone to the background, the window is sent back into the page.
  */
-async function maybeStart() {
-  if (active || busy || !enabled() || document.visibilityState !== "visible") return;
-  const videoId = currentVideoId();
-  if (!videoId || attempted.has(videoId)) return;
-  if (!playerVideo() || !currentFrame()) return;
-  busy = true;
-  attempted.add(videoId);
-  try {
-    await openNative(videoId);
-  } catch (error) {
-    dbg(`native: could not start: ${String(error)}`);
-    if (active) void closeNative("failed");
-  } finally {
-    busy = false;
-  }
-}
-
-function labelFor(): string {
-  if (!enabled()) return "Native player: off";
-  return `Native player ✓ ${openedQuality}`;
-}
-
-function ensureSwitch(): HTMLButtonElement {
-  if (switchButton?.isConnected) return switchButton;
-  const created = document.createElement("button");
-  created.id = SWITCH_ID;
-  created.type = "button";
-  Object.assign(created.style, {
-    position: "fixed",
-    right: "8px",
-    bottom: "calc(env(safe-area-inset-bottom, 0px) + 84px)",
-    zIndex: "2147483000",
-    maxWidth: "70vw",
-    padding: "6px 10px",
-    borderRadius: "14px",
-    border: "1px solid rgba(255,255,255,0.3)",
-    background: "rgba(0,0,0,0.72)",
-    color: "#fff",
-    font: "11px/1.3 -apple-system, system-ui, sans-serif",
-    display: "none",
-  } satisfies Partial<CSSStyleDeclaration>);
-  created.addEventListener("click", () => {
-    const turnOn = !enabled();
-    setEnabled(turnOn);
-    const videoId = currentVideoId();
-    if (turnOn && videoId) attempted.delete(videoId);
-    if (!turnOn && active) void closeNative("user");
-    created.textContent = labelFor();
-  });
-  document.body.appendChild(created);
-  switchButton = created;
-  return created;
-}
-
-function refresh() {
-  if (!document.body) return;
-  const shown = ensureSwitch();
-  // Only worth the screen space when it says something: it is on (tap to turn off) or it was turned off (tap
-  // to turn on). When it is on but not used for this video, there is nothing to show.
-  const worthShowing = active || !enabled();
-  shown.style.display = worthShowing && playerVideo() !== null && document.visibilityState === "visible" ? "block" : "none";
-  shown.textContent = labelFor();
-  void maybeStart();
+function autoPipOnActive() {
+  dbg(`LIFECYCLE didBecomeActive exitWhenActive=${exitWhenActive} leftForBackground=${leftForBackground}`);
+  resigning = false;
+  const video = playerVideo();
+  if (exitWhenActive && video && !leftForBackground && nativePipActive(video)) exitNativePip(video);
+  exitWhenActive = false;
+  leftForBackground = false;
 }
 
 if (ON_IOS) {
-  window.setInterval(refresh, 800);
-  // A video opening must be picked up before it plays: look as soon as the player changes, and often.
-  usePlayerStore.subscribe(() => void maybeStart());
-  window.setInterval(() => void maybeStart(), 100);
-  // The moment the page's video starts to load or play, take it over: do not wait for the next look.
-  for (const type of ["loadstart", "play", "playing"]) {
-    document.addEventListener(
-      type,
-      (event) => {
-        if (event.target instanceof HTMLVideoElement && event.target.closest("#flow-player-root")) void maybeStart();
-      },
-      true,
-    );
+  const hooks = window as unknown as {
+    __flowAutoPip?: () => void;
+    __flowAutoPipBackground?: () => void;
+    __flowAutoPipActive?: () => void;
+  };
+  hooks.__flowAutoPip = autoPipOnLeave;
+  hooks.__flowAutoPipBackground = () => {
+    dbg("LIFECYCLE didEnterBackground");
+    leftForBackground = true;
+    const video = playerVideo();
+    if (video) askAgainWhileLeaving(video, "in background");
+  };
+  hooks.__flowAutoPipActive = autoPipOnActive;
+  // iOS takes the app away within a fraction of a second, and when that comes before the floating window has
+  // finished opening, the video falls back to inline and nothing floats. Ask again while the app is still
+  // being left.
+  document.addEventListener(
+    "webkitpresentationmodechanged",
+    (event) => {
+      const video = event.target;
+      if (!(video instanceof HTMLVideoElement) || nativePipActive(video)) return;
+      if (!resigning) return;
+      dbg("PiP fell back to inline while leaving");
+      window.setTimeout(() => askAgainWhileLeaving(video, "after fall-back"), 0);
+    },
+    true,
+  );
+  invoke("register_auto_pip").catch(() => {
+    // Only iOS builds carry this command.
+  });
+  // When the app is opened again, say so if the last swipe away was meant to start PiP and did not.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    const attempt = lastAutoPipAttempt;
+    lastAutoPipAttempt = null;
+    if (!attempt || attempt.entered || Date.now() - attempt.at > 10 * 60 * 1000) return;
+    useUiStore.getState().showToast({
+      variant: "error",
+      message: `Picture in picture did not start when leaving the app: ${attempt.diagnosis}`,
+      durationMs: 15000,
+    });
+  });
+}
+
+// ---- Picture in Picture asked for by the system -----------------------------------------------------
+//
+// Some WebKit versions can start PiP themselves when the app is left, by calling this action. Harmless where
+// it is unknown: registering it throws there.
+if (ON_IOS) {
+  try {
+    navigator.mediaSession.setActionHandler("enterpictureinpicture" as unknown as MediaSessionAction, () => {
+      const video = playerVideo();
+      if (video && !video.paused && !video.ended && video.readyState >= 2) enterNativePip(video);
+    });
+  } catch {
+    // Not supported on this WebKit.
   }
 }
