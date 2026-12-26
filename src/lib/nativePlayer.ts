@@ -49,7 +49,7 @@ const COVER_SCAN_FRAMES = 30;
 /** How often to look whether something in the page (a dialog, a menu) lies over the mini player. */
 const OVERLAY_SCAN_FRAMES = 6;
 /** How long the native side has to build its player from the two files before giving up. */
-const OPEN_TIMEOUT_MS = 15000;
+const OPEN_TIMEOUT_MS = 30000;
 
 type Box = { x: number; y: number; width: number; height: number };
 type Frame = Box & {
@@ -223,6 +223,75 @@ function releaseBackgrounds() {
   heldBackgrounds.clear();
 }
 
+/** The box that holds the whole player. It floats over the page, it is not inside the part it covers. */
+function playerFrame(): HTMLElement | null {
+  const root = playerRoot();
+  return root?.closest<HTMLElement>("[data-flow-player-frame]") ?? root;
+}
+
+/**
+ * Clears what lies UNDER the player. The player floats over the page, so clearing its own backgrounds and its
+ * parents' is not enough: the watch page keeps a black placeholder box in the same spot, and that box was what
+ * showed through the hole instead of the video.
+ */
+function clearBehind(frameElement: HTMLElement) {
+  const box = frameElement.getBoundingClientRect();
+  if (box.width < 1 || box.height < 1) return;
+  const spots = [0.02, 0.25, 0.5, 0.75, 0.98];
+  for (const across of spots) {
+    for (const down of spots) {
+      // Listed from the top: whatever comes after the player's own elements is behind it.
+      let belowPlayer = false;
+      for (const element of document.elementsFromPoint(box.left + box.width * across, box.top + box.height * down)) {
+        if (frameElement.contains(element)) {
+          belowPlayer = true;
+          continue;
+        }
+        if (!belowPlayer) continue;
+        if (element.matches("img, canvas, video, svg, picture, iframe")) {
+          element.setAttribute(COVER_ATTR, "");
+        } else if (element instanceof HTMLElement) {
+          const style = getComputedStyle(element);
+          if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) clearBackground(element);
+        }
+      }
+    }
+  }
+}
+
+/** Page parts hidden while the player fills the screen, with what their own `visibility` was. */
+const heldHidden = new Map<HTMLElement, [string, string]>();
+
+/** Menus, dialogs, toasts and the log sit above the player and must stay. */
+function isAbovePlayer(element: HTMLElement): boolean {
+  if (element.id === SWITCH_ID) return true;
+  if (Number.parseInt(getComputedStyle(element).zIndex, 10) >= 300) return true;
+  const overlay = '[role="dialog"], [role="menu"], [role="listbox"], [role="alert"], [role="status"]';
+  return element.matches(overlay) || element.querySelector(overlay) !== null;
+}
+
+/**
+ * Fullscreen: the whole page is under the player, text and all, and a see-through player would show it
+ * instead of the video. Hide every part of the page that is not the player or above it.
+ */
+function hidePageBehind(frameElement: HTMLElement) {
+  for (let node: HTMLElement = frameElement; node.parentElement && node !== document.body; node = node.parentElement) {
+    for (const sibling of node.parentElement.children) {
+      if (sibling === node || !(sibling instanceof HTMLElement) || heldHidden.has(sibling) || isAbovePlayer(sibling)) continue;
+      heldHidden.set(sibling, [sibling.style.getPropertyValue("visibility"), sibling.style.getPropertyPriority("visibility")]);
+      sibling.style.setProperty("visibility", "hidden", "important");
+    }
+  }
+}
+
+function showPageBehind() {
+  for (const [element, [value, priority]] of heldHidden) {
+    if (value) element.style.setProperty("visibility", value, priority);
+    else element.style.removeProperty("visibility");
+  }
+  heldHidden.clear();
+}
+
 function applyHole(scanInside: boolean) {
   if (!document.getElementById(STYLE_ID)) {
     const style = document.createElement("style");
@@ -239,12 +308,19 @@ function applyHole(scanInside: boolean) {
     // Nothing to see through to: behind the mini player is another page, and its own box stays black.
     for (const element of document.querySelectorAll(`[${HOLE_ATTR}]`)) element.removeAttribute(HOLE_ATTR);
     releaseBackgrounds();
+    showPageBehind();
     return;
   }
   if (content) clearBackground(content);
   for (let element: HTMLElement | null = root; element; element = element.parentElement) {
     const style = getComputedStyle(element);
     if (style.backgroundImage !== "none" || alphaOf(style.backgroundColor) > 0) clearBackground(element);
+  }
+  const frameElement = playerFrame();
+  if (frameElement) {
+    if (usePlayerStore.getState().isVideoFullscreen) hidePageBehind(frameElement);
+    else showPageBehind();
+    clearBehind(frameElement);
   }
   // While the video floats, the page covers the player on purpose, to say so.
   if (!scanInside || !content || isNativePlayerFloating()) return;
@@ -296,6 +372,7 @@ function probeHole() {
 
 function removeHole() {
   releaseBackgrounds();
+  showPageBehind();
   document.getElementById(STYLE_ID)?.remove();
   for (const element of document.querySelectorAll(`[${HOLE_ATTR}], [${COVER_ATTR}]`)) {
     element.removeAttribute(HOLE_ATTR);
