@@ -770,6 +770,90 @@ impl ItemHandle {
     }
 }
 
+/// The HLS playlists the page made for a video (src/lib/nativeHls.ts).
+#[derive(Deserialize)]
+pub struct Playlists {
+    master: String,
+    video: String,
+    audio: String,
+}
+
+/// What the playlist server hands out, newest last: path and text.
+static PLAYLISTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+static PLAYLIST_PORT: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
+static PLAYLIST_NUMBER: AtomicU64 = AtomicU64::new(0);
+
+/// Answers one request for a playlist. AVPlayer reads playlists over HTTP only, so they need a server.
+fn serve_playlist(mut stream: std::net::TcpStream) {
+    use std::io::{Read, Write};
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut request = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    while !request.windows(4).any(|end| end == b"\r\n\r\n") && request.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => request.extend_from_slice(&chunk[..count]),
+        }
+    }
+    let text = String::from_utf8_lossy(&request);
+    let mut words = text.split_whitespace();
+    let method = words.next().unwrap_or_default();
+    let path = words.next().unwrap_or_default();
+    let found = PLAYLISTS
+        .lock()
+        .ok()
+        .and_then(|lists| lists.iter().find(|(name, _)| name == path).map(|(_, body)| body.clone()));
+    let (status, body) = match found {
+        Some(body) => ("200 OK", body),
+        None => ("404 Not Found", String::new()),
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(body.as_bytes());
+    }
+}
+
+/// The port of the playlist server on this device, started when first needed (and again if iOS closed it
+/// while the app was asleep).
+fn playlist_port() -> Result<u16, String> {
+    let mut port = PLAYLIST_PORT.lock().map_err(|_| "the playlist server is stuck".to_string())?;
+    if let Some(open) = *port {
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], open));
+        if std::net::TcpStream::connect_timeout(&address, Duration::from_millis(300)).is_ok() {
+            return Ok(open);
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
+    let open = listener.local_addr().map_err(|error| error.to_string())?.port();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            // A dead socket only ever fails: stop, and the next open starts a new one.
+            let Ok(stream) = connection else { break };
+            std::thread::spawn(move || serve_playlist(stream));
+        }
+    });
+    *port = Some(open);
+    Ok(open)
+}
+
+/// Makes the playlists readable and returns the address of the one to open.
+fn publish(playlists: Playlists) -> Result<String, String> {
+    let port = playlist_port()?;
+    let number = PLAYLIST_NUMBER.fetch_add(1, Ordering::AcqRel);
+    let mut lists = PLAYLISTS.lock().map_err(|_| "the playlist server is stuck".to_string())?;
+    lists.push((format!("/{number}/master.m3u8"), playlists.master));
+    lists.push((format!("/{number}/video.m3u8"), playlists.video));
+    lists.push((format!("/{number}/audio.m3u8"), playlists.audio));
+    // The last few videos' worth is plenty.
+    let extra = lists.len().saturating_sub(12);
+    lists.drain(..extra);
+    Ok(format!("http://127.0.0.1:{port}/{number}/master.m3u8"))
+}
+
 /// An `AVURLAsset` for `url`, autoreleased into the current pool.
 ///
 /// SAFETY: call inside an autorelease pool.
@@ -1129,6 +1213,7 @@ pub async fn native_player_open(
     app: AppHandle,
     url: String,
     audio_url: Option<String>,
+    playlists: Option<Playlists>,
     start: f64,
     frame: Frame,
     backdrop: [f64; 3],
@@ -1136,7 +1221,11 @@ pub async fn native_player_open(
 ) -> Result<(), String> {
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     // Building the item waits on the network (the files' headers), so it is done off the main thread.
-    let item = tauri::async_runtime::spawn_blocking(move || build_item(&url, audio_url.as_deref()))
+    let item = tauri::async_runtime::spawn_blocking(move || match playlists {
+        // With playlists nothing is read here: AVPlayer fetches what it needs as it plays.
+        Some(playlists) => build_item(&publish(playlists)?, None),
+        None => build_item(&url, audio_url.as_deref()),
+    })
         .await
         .map_err(|error| error.to_string())??;
     if GENERATION.load(Ordering::Acquire) != generation {
