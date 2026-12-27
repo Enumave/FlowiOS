@@ -3,6 +3,7 @@ import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
 import { usePlayerStore } from "../store/usePlayerStore";
 import { getSettingValue } from "../store/useAppSettingsStore";
+import { buildPlaylists, type NativePlaylists } from "./nativeHls";
 import { dbg, playerVideo } from "./nativePip";
 import { pickNativeSource, type NativeSource } from "./nativeSource";
 import { attachFacade, detachFacade, isFacadePending, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
@@ -59,12 +60,14 @@ type Frame = Box & {
   /** Round openings in a picture that is in front, from its top left. */
   cutouts: Box[];
 };
-type CloseReason = "audio-changed" | "user" | "video-changed" | "failed" | "gone";
+type CloseReason = "reopen" | "audio-changed" | "user" | "video-changed" | "failed" | "gone";
 
 let active = false;
 let busy = false;
 let switchButton: HTMLButtonElement | null = null;
 let openedVideoId: string | null = null;
+/** Whether the open video was given to the native player as playlists. */
+let openedWithPlaylists = false;
 let openedAt = 0;
 let openedQuality = "";
 let openedInfo: StreamInfo | null = null;
@@ -76,6 +79,8 @@ let frameCount = 0;
 let lastCoverReport = "";
 /** When the native player reopens (other audio), whether it should carry on playing. */
 let reopenPlaying: boolean | null = null;
+/** Set once playlists have failed here: from then on the two files are joined, the slow way that works. */
+let avoidPlaylists = false;
 /** Videos the native player has already been tried on this launch: a failure is not retried in a loop. */
 const attempted = new Set<string>();
 
@@ -389,6 +394,7 @@ function track() {
     return;
   }
   if (!isNativePlayerReady() && performance.now() - openedAt > START_TIMEOUT_MS) {
+    if (openedWithPlaylists && openedVideoId && retryWithoutPlaylists(openedVideoId, "not loaded in time")) return;
     dbg("native: did not load in time, back to the web player");
     toast("Native player did not start; using the normal player.");
     void closeNative("failed");
@@ -427,6 +433,19 @@ function toast(message: string) {
   useUiStore.getState().showToast({ variant: "error", message, durationMs: 6000 });
 }
 
+/**
+ * The native player could not play what it was given. If that was playlists, open the video again the other
+ * way, without the web player playing in between. Returns false when there is nothing else to try.
+ */
+function retryWithoutPlaylists(videoId: string, why: string): boolean {
+  if (avoidPlaylists) return false;
+  avoidPlaylists = true;
+  dbg(`native: playlists did not play (${why}), joining the files instead`);
+  attempted.delete(videoId);
+  void closeNative("reopen");
+  return true;
+}
+
 /** Hands the page's video back to the web player (it was only standing in), where it had got to. */
 function giveBack(reason: "video-changed" | "no-source" | "failed") {
   const last = detachFacade();
@@ -463,6 +482,7 @@ async function openNative(videoId: string): Promise<boolean> {
       ...settings,
       autoplay: wantsToPlay,
       onFailed: (message) => {
+        if (openedWithPlaylists && retryWithoutPlaylists(videoId, message)) return;
         dbg(`native: failed: ${message}`);
         toast(`Native player failed (${message}); using the normal player.`);
         void closeNative("failed");
@@ -476,6 +496,7 @@ async function openNative(videoId: string): Promise<boolean> {
   let info: StreamInfo;
   let source: NativeSource | null;
   let resolvedAt = pressedAt;
+  let indexedAt = pressedAt;
   try {
     info = await resolveStreamInfo(videoId);
     resolvedAt = performance.now();
@@ -492,6 +513,19 @@ async function openNative(videoId: string): Promise<boolean> {
       giveBack("no-source");
       return false;
     }
+    let playlists: NativePlaylists | null = null;
+    const variant = (info.variants ?? []).find((entry) => entry.localUrl === source?.url);
+    const track = (info.audioTracks ?? []).find((entry) => entry.localUrl === source?.audioUrl);
+    if (!avoidPlaylists && variant && track) {
+      try {
+        playlists = await buildPlaylists(variant, track);
+        if (!playlists) dbg("native: a file has no index, joining the files instead");
+      } catch (error) {
+        dbg(`native: could not read the file index (${String(error)}), joining the files instead`);
+      }
+    }
+    indexedAt = performance.now();
+    openedWithPlaylists = playlists !== null;
     const start = pendingStartTime();
     const frame = currentFrame() ?? firstFrame;
     const backdrop = pageBackdrop();
@@ -502,6 +536,7 @@ async function openNative(videoId: string): Promise<boolean> {
         invoke("native_player_open", {
           url: source.url,
           audioUrl: source.audioUrl,
+          playlists,
           start,
           frame,
           backdrop,
@@ -536,7 +571,8 @@ async function openNative(videoId: string): Promise<boolean> {
     "playing",
     () =>
       dbg(
-        `native: timing resolve=${Math.round(resolvedAt - pressedAt)}ms open=${Math.round(openedAtMs - resolvedAt)}ms ` +
+        `native: timing resolve=${Math.round(resolvedAt - pressedAt)}ms index=${Math.round(indexedAt - resolvedAt)}ms ` +
+          `open=${Math.round(openedAtMs - indexedAt)}ms ` +
           `first-play=${Math.round(performance.now() - openedAtMs)}ms total=${Math.round(performance.now() - pressedAt)}ms`,
       ),
     { once: true },
@@ -554,7 +590,7 @@ async function openNative(videoId: string): Promise<boolean> {
   missingFrames = 0;
   frameCount = 0;
   applyHole(true);
-  dbg(`native: open ${source.label} playing=${wantsPlayback()} start=${startedAt.toFixed(1)}s`);
+  dbg(`native: open (${openedWithPlaylists ? "playlists" : "joined files"}) ${source.label} playing=${wantsPlayback()} start=${startedAt.toFixed(1)}s`);
   window.requestAnimationFrame(track);
   return true;
 }
@@ -573,7 +609,7 @@ async function closeNative(reason: CloseReason) {
   if (!video || reason === "video-changed") return;
   const seconds = closedAt > 0 ? closedAt : last.time;
   if (Number.isFinite(seconds) && seconds > 0) video.currentTime = seconds;
-  if (reason === "audio-changed") {
+  if (reason === "audio-changed" || reason === "reopen") {
     // The native player opens again at once with the other audio: do not let the web player play in between.
     reopenPlaying = last.playing;
     return;
