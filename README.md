@@ -15,26 +15,13 @@
 
 ---
 
-## Features
-
-- Native video playback with quality and codec selection, SABR/DASH/HLS support, chapters, subtitles, playback speed, queues, mini-player, and Picture-in-Picture.
-- YouTube Music home, search, artists, albums, playlists, queue management, synchronized lyrics, repeat, shuffle, and equalizer controls.
-- A dedicated Shorts feed with comments, descriptions, saved Shorts, looping, auto-next, and timed scrolling modes.
-- Local subscriptions, playlists, Watch Later, likes, albums, video and music history, Continue Watching, and regional Explore feeds.
-- Channel pages with videos, Shorts, playlists, community posts, comments, and live chat support.
-- SponsorBlock, DeArrow, Return YouTube Dislike, and Discord Rich Presence integrations.
-- Imports from Flow backups, Google Takeout, NewPipe, LibreTube, FreeTube, and OPML.
-
-### FlowNeuro
-
-FlowNeuro is Flow's native local recommendation engine. It learns from watches, skips, likes, dislikes, searches, topic preferences, and creator affinity, and ranks content on your device without sending a recommendation profile to a Flow server.
-
-The Control Center lets you inspect topic weights, time-based patterns, channel memory, learning activity, and blocked content. You can export, import, reset, or temporarily pause learning with Deep Flow mode.
+## Active Status
+Developing but slow cause holiday season.
 
 ---
-
 ## Privacy and security
 
+- No extra added feature from the Official build other that required codes to make it run on iOS.
 - No Google account is required, and Flow contains no advertising or analytics SDK.
 - History, settings, library data, and recommendation state are stored locally in SQLite.
 - Tauri permissions are restricted to the main window and the OS, dialog, and external-link capabilities the app uses.
@@ -106,16 +93,3 @@ Flow Desktop is free software licensed under the [GNU General Public License v3.
 This license requires that any project using Flow's source code, including the FlowNeuro engine, must also be released as open source under GPLv3. It may not be used in a proprietary or closed-source application.
 
 Copyright © 2025–2026 A-EDev
-
----
-
-## Star History
-
-<a href="https://github.com/Flow-Tube/Flow-Desktop/stargazers">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://assets.flow-tube.org/v1/stars/stars-flow-desktop-dark.svg">
-    <img alt="Star history of Flow Desktop" src="https://assets.flow-tube.org/v1/stars/stars-flow-desktop-light.svg" width="100%">
-  </picture>
-</a>
-
-
