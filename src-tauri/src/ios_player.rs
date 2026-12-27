@@ -51,6 +51,8 @@ static PLAY_AFTER_PIP: AtomicBool = AtomicBool::new(false);
 /// Whether the video was playing when the app began to be left, and whether the app then really left.
 static WAS_PLAYING: AtomicBool = AtomicBool::new(false);
 static LEFT: AtomicBool = AtomicBool::new(false);
+/// The picture's layer has let go of the player, so that the sound carries on in the background.
+static DETACHED: AtomicBool = AtomicBool::new(false);
 /// What happened to the floating window since the page last asked.
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const MAX_NOTES: usize = 40;
@@ -490,6 +492,8 @@ fn stop_pip() {
 }
 
 extern "C-unwind" fn pip_will_start(_delegate: &AnyObject, _selector: Sel, _pip: *mut AnyObject) {
+    // A window that opens late needs the picture back.
+    reattach_picture();
     PIP_STARTING.store(true, Ordering::Release);
     note("will start");
 }
@@ -507,6 +511,9 @@ extern "C-unwind" fn pip_failed_to_start(
 ) {
     PIP_STARTING.store(false, Ordering::Release);
     PIP_BY_BUTTON.store(false, Ordering::Release);
+    if LEFT.load(Ordering::Acquire) && WAS_PLAYING.load(Ordering::Acquire) {
+        play_in_background();
+    }
     // SAFETY: AVKit passes a live error, on the main thread.
     note(format!("FAILED to start: {}", unsafe { describe_error(error) }));
 }
@@ -667,8 +674,42 @@ pub(crate) fn app_will_resign_active() {
     }
 }
 
-/// The app really left. If iOS has not floated a video that was playing, asks for it outright: it may be too late,
-/// but then iOS says why.
+/// Keeps the sound going with no floating window (the screen was locked, or iOS would not float the video).
+/// iOS pauses a video whose picture is still attached to a layer when the app is in the background, so the
+/// layer lets go of the player and the player is told to go on.
+fn play_in_background() {
+    let layer = LAYER.load(Ordering::Acquire);
+    if layer.is_null() || PLAYER.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    DETACHED.store(true, Ordering::Release);
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let nothing: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![layer, setPlayer: nothing];
+    }
+    play_on_main();
+    note("in the background with no floating window: the sound goes on");
+}
+
+/// Puts the picture back on its layer.
+fn reattach_picture() {
+    if !DETACHED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let layer = LAYER.load(Ordering::Acquire);
+    let player = PLAYER.load(Ordering::Acquire);
+    if layer.is_null() || player.is_null() {
+        return;
+    }
+    // SAFETY: both are live while stored; main thread.
+    unsafe {
+        let _: () = msg_send![layer, setPlayer: player];
+    }
+}
+
+/// The app really left. A video that was playing either floats (iOS has started that by now) or carries on as
+/// sound alone.
 pub(crate) fn app_did_enter_background() {
     let pip = PIP.load(Ordering::Acquire);
     if pip.is_null() {
@@ -681,16 +722,13 @@ pub(crate) fn app_did_enter_background() {
     if active || starting || !WAS_PLAYING.load(Ordering::Acquire) {
         return;
     }
-    note("iOS did not start it by itself; asking");
-    // SAFETY: live while stored; main thread.
-    unsafe {
-        let _: () = msg_send![pip, startPictureInPicture];
-    }
+    play_in_background();
 }
 
 /// The app is back. A video that floated because the app was left goes back into its place; one floated with the
 /// page's button stays where it is.
 pub(crate) fn app_did_become_active() {
+    reattach_picture();
     if LEFT.swap(false, Ordering::AcqRel) && !PIP_BY_BUTTON.load(Ordering::Acquire) {
         stop_pip();
     }
@@ -722,7 +760,7 @@ fn close_on_main() -> f64 {
     let view = VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let layer = LAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let pip = PIP.swap(std::ptr::null_mut(), Ordering::AcqRel);
-    for flag in [&PIP_STARTING, &PIP_STOPPING, &PIP_BY_BUTTON, &PLAY_AFTER_PIP, &WAS_PLAYING, &LEFT, &ON_TOP] {
+    for flag in [&PIP_STARTING, &PIP_STOPPING, &PIP_BY_BUTTON, &PLAY_AFTER_PIP, &WAS_PLAYING, &LEFT, &ON_TOP, &DETACHED] {
         flag.store(false, Ordering::Release);
     }
     let web_view = WEB_VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
