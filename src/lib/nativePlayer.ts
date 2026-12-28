@@ -566,6 +566,13 @@ async function openNative(videoId: string): Promise<boolean> {
 
   const openedAtMs = performance.now();
   markNativeOpened();
+  // The lock screen and Control Center: WebKit publishes these for its own player, not for the native one.
+  const playingVideo = usePlayerStore.getState().currentVideo;
+  void invoke("native_player_now_playing", {
+    title: playingVideo?.title ?? "",
+    artist: playingVideo?.channelName ?? "",
+    artworkUrl: playingVideo?.thumbnailUrl ?? null,
+  }).catch((error) => dbg(`native: lock screen controls not set: ${String(error)}`));
   // How long each step took, from the video opening to the first picture moving.
   video.addEventListener(
     "playing",
