@@ -752,10 +752,237 @@ fn set_pip_on_main(on: bool) -> Result<(), String> {
     Ok(())
 }
 
+// ---- the lock screen and Control Center -----------------------------------------------------------
+//
+// The web player gets these from WebKit. A native player has to publish them itself: what is playing (title,
+// channel, picture, progress) and what the buttons do. The buttons act here, natively, so they work while iOS
+// has the page asleep; the page's player follows when it next looks (see nativeVideoFacade.ts).
+
+#[link(name = "MediaPlayer", kind = "framework")]
+unsafe extern "C" {
+    static MPMediaItemPropertyTitle: *mut AnyObject;
+    static MPMediaItemPropertyArtist: *mut AnyObject;
+    static MPMediaItemPropertyPlaybackDuration: *mut AnyObject;
+    static MPMediaItemPropertyArtwork: *mut AnyObject;
+    static MPNowPlayingInfoPropertyElapsedPlaybackTime: *mut AnyObject;
+    static MPNowPlayingInfoPropertyPlaybackRate: *mut AnyObject;
+}
+
+/// Seconds the skip buttons move.
+const SKIP_SECONDS: f64 = 10.0;
+
+/// Title and channel of what is playing, while there is something to show.
+static NOW_PLAYING: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// The `MPMediaItemArtwork` for it (retained), once its picture has arrived.
+static ARTWORK: AtomicPtr<AnyObject> = AtomicPtr::new(std::ptr::null_mut());
+/// Counts what has been shown, so that a slow picture cannot land on the next video.
+static SHOWN: AtomicU64 = AtomicU64::new(0);
+/// The speed and length last published (bits of an `f32` and whole seconds), to publish again when they change.
+static PUBLISHED_RATE: AtomicU32 = AtomicU32::new(0);
+static PUBLISHED_DURATION: AtomicU64 = AtomicU64::new(0);
+static COMMANDS_ADDED: AtomicBool = AtomicBool::new(false);
+
+/// An `NSString`, autoreleased, or nil for text with a stray zero byte.
+///
+/// SAFETY: call on a thread with an autorelease pool (the main thread).
+unsafe fn ns_string(text: &str) -> *mut AnyObject {
+    let Ok(c_text) = CString::new(text) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: a zero-terminated UTF-8 string that outlives the call.
+    unsafe { msg_send![class!(NSString), stringWithUTF8String: c_text.as_ptr()] }
+}
+
+/// Where the player is (seconds), how long the video is (0 if not known) and how fast it is going.
+fn clock() -> Option<(f64, f64, f32)> {
+    let player = PLAYER.load(Ordering::Acquire);
+    if player.is_null() {
+        return None;
+    }
+    // SAFETY: live while stored; main thread.
+    unsafe {
+        let time: CMTime = msg_send![player, currentTime];
+        let rate: f32 = msg_send![player, rate];
+        let item: *mut AnyObject = msg_send![player, currentItem];
+        let mut duration = 0.0;
+        if !item.is_null() {
+            let length: CMTime = msg_send![item, duration];
+            duration = cm_seconds(length);
+        }
+        Some((cm_seconds(time), duration, rate))
+    }
+}
+
+/// Writes what is playing to the lock screen. `at` overrides the position, for a seek still under way.
+fn publish_now_playing(at: Option<f64>) {
+    let Some((time, duration, rate)) = clock() else {
+        return;
+    };
+    let Some((title, artist)) = NOW_PLAYING.lock().ok().and_then(|shown| shown.clone()) else {
+        return;
+    };
+    PUBLISHED_RATE.store(rate.to_bits(), Ordering::Release);
+    PUBLISHED_DURATION.store(duration as u64, Ordering::Release);
+    // SAFETY: main thread; the dictionary keeps what is put in it, and the centre copies the dictionary.
+    unsafe {
+        let info: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
+        let set = |key: *mut AnyObject, value: *mut AnyObject| {
+            if !value.is_null() {
+                let _: () = msg_send![info, setObject: value, forKey: key];
+            }
+        };
+        let number = |value: f64| -> *mut AnyObject { msg_send![class!(NSNumber), numberWithDouble: value] };
+        set(MPMediaItemPropertyTitle, ns_string(&title));
+        set(MPMediaItemPropertyArtist, ns_string(&artist));
+        if duration > 0.0 {
+            set(MPMediaItemPropertyPlaybackDuration, number(duration));
+        }
+        set(MPNowPlayingInfoPropertyElapsedPlaybackTime, number(at.unwrap_or(time)));
+        set(MPNowPlayingInfoPropertyPlaybackRate, number(f64::from(rate)));
+        set(MPMediaItemPropertyArtwork, ARTWORK.load(Ordering::Acquire));
+        let centre: *mut AnyObject = msg_send![class!(MPNowPlayingInfoCenter), defaultCenter];
+        let _: () = msg_send![centre, setNowPlayingInfo: info];
+    }
+}
+
+/// The buttons the lock screen offers. Skip, not next and previous: those need the page to load another video.
+fn remote_commands() -> [*mut AnyObject; 6] {
+    // SAFETY: the shared command centre and its commands live as long as the app.
+    unsafe {
+        let centre: *mut AnyObject = msg_send![class!(MPRemoteCommandCenter), sharedCommandCenter];
+        [
+            msg_send![centre, playCommand],
+            msg_send![centre, pauseCommand],
+            msg_send![centre, togglePlayPauseCommand],
+            msg_send![centre, skipForwardCommand],
+            msg_send![centre, skipBackwardCommand],
+            msg_send![centre, changePlaybackPositionCommand],
+        ]
+    }
+}
+
+/// Gives a command what it does. iOS keeps a copy of the block.
+///
+/// SAFETY: `command` must be an `MPRemoteCommand`.
+unsafe fn on_command(command: *mut AnyObject, action: fn(*mut AnyObject)) {
+    let handler = block2::RcBlock::new(move |event: *mut AnyObject| -> isize {
+        action(event);
+        0 // MPRemoteCommandHandlerStatusSuccess
+    });
+    // SAFETY: per the contract.
+    unsafe {
+        let _: *mut AnyObject = msg_send![command, addTargetWithHandler: &*handler];
+    }
+}
+
+fn skip_by(seconds: f64) {
+    if let Some((time, _, _)) = clock() {
+        seek_on_main((time + seconds).max(0.0));
+    }
+}
+
+fn add_remote_commands() {
+    let [play, pause, toggle, forward, backward, position] = remote_commands();
+    // SAFETY: each is the command it is named for; main thread.
+    unsafe {
+        let interval: *mut AnyObject = msg_send![class!(NSNumber), numberWithDouble: SKIP_SECONDS];
+        let intervals: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: interval];
+        let _: () = msg_send![forward, setPreferredIntervals: intervals];
+        let _: () = msg_send![backward, setPreferredIntervals: intervals];
+        on_command(play, |_| play_on_main());
+        on_command(pause, |_| pause_on_main());
+        on_command(toggle, |_| {
+            if clock().is_some_and(|(_, _, rate)| rate != 0.0) {
+                pause_on_main();
+            } else {
+                play_on_main();
+            }
+        });
+        on_command(forward, |_| skip_by(SKIP_SECONDS));
+        on_command(backward, |_| skip_by(-SKIP_SECONDS));
+        on_command(position, |event| {
+            // This command's events are `MPChangePlaybackPositionCommandEvent`s (the outer SAFETY block covers it).
+            let seconds: f64 = msg_send![event, positionTime];
+            seek_on_main(seconds);
+        });
+    }
+}
+
+fn enable_remote_commands(on: bool) {
+    for command in remote_commands() {
+        // SAFETY: a live command; main thread.
+        unsafe {
+            let _: () = msg_send![command, setEnabled: Bool::new(on)];
+        }
+    }
+}
+
+/// Takes the video off the lock screen.
+fn clear_now_playing() {
+    SHOWN.fetch_add(1, Ordering::AcqRel);
+    let shown = NOW_PLAYING.lock().ok().and_then(|mut shown| shown.take());
+    drop(take(&ARTWORK));
+    if shown.is_none() {
+        return;
+    }
+    enable_remote_commands(false);
+    // SAFETY: main thread.
+    unsafe {
+        let centre: *mut AnyObject = msg_send![class!(MPNowPlayingInfoCenter), defaultCenter];
+        let nothing: *mut AnyObject = std::ptr::null_mut();
+        let _: () = msg_send![centre, setNowPlayingInfo: nothing];
+    }
+}
+
+/// Downloads the picture for the lock screen. Slow: not for the main thread.
+fn load_image(url: &str) -> Option<ItemHandle> {
+    autoreleasepool(|_| {
+        // SAFETY: inside the pool; the image is made with `alloc` and handed on as a retained pointer.
+        unsafe {
+            let address: *mut AnyObject = msg_send![class!(NSURL), URLWithString: ns_string(url)];
+            if address.is_null() {
+                return None;
+            }
+            let data: *mut AnyObject = msg_send![class!(NSData), dataWithContentsOfURL: address];
+            if data.is_null() {
+                return None;
+            }
+            let allocated: Allocated<AnyObject> = msg_send![class!(UIImage), alloc];
+            let image: Option<Retained<AnyObject>> = msg_send![allocated, initWithData: data];
+            image.map(|image| ItemHandle(Retained::into_raw(image)))
+        }
+    })
+}
+
+/// Puts the picture on the lock screen, if the video it belongs to is still the one shown.
+fn show_artwork(image: ItemHandle, number: u64) {
+    // SAFETY: the retained pointer `load_image` made.
+    let Some(image) = (unsafe { Retained::from_raw(image.get()) }) else {
+        return;
+    };
+    if SHOWN.load(Ordering::Acquire) != number {
+        return;
+    }
+    // SAFETY: main thread; the block owns the image for as long as iOS keeps the artwork.
+    unsafe {
+        let size: CGSize = msg_send![&*image, size];
+        let picture = block2::RcBlock::new(move |_: CGSize| -> *mut AnyObject { Retained::as_ptr(&image).cast_mut() });
+        let allocated: Allocated<AnyObject> = msg_send![class!(MPMediaItemArtwork), alloc];
+        let artwork: Option<Retained<AnyObject>> =
+            msg_send![allocated, initWithBoundsSize: size, requestHandler: &*picture];
+        if let Some(artwork) = artwork {
+            drop(take(&ARTWORK));
+            ARTWORK.store(Retained::into_raw(artwork), Ordering::Release);
+            publish_now_playing(None);
+        }
+    }
+}
+
 /// Takes down the player if there is one: out of the window, stopped, released, the web view opaque
 /// again. Returns where it was, in seconds.
 fn close_on_main() -> f64 {
     GENERATION.fetch_add(1, Ordering::AcqRel);
+    clear_now_playing();
     let player = PLAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let view = VIEW.swap(std::ptr::null_mut(), Ordering::AcqRel);
     let layer = LAYER.swap(std::ptr::null_mut(), Ordering::AcqRel);
@@ -1123,6 +1350,11 @@ fn status_on_main() -> String {
 
 /// The player's full state, or none when there is no player.
 fn state_on_main() -> Option<PlayerState> {
+    if let Some((_, duration, rate)) = clock() {
+        if rate.to_bits() != PUBLISHED_RATE.load(Ordering::Acquire) || duration as u64 != PUBLISHED_DURATION.load(Ordering::Acquire) {
+            publish_now_playing(None);
+        }
+    }
     let player = PLAYER.load(Ordering::Acquire);
     if player.is_null() {
         return None;
@@ -1194,6 +1426,7 @@ fn play_on_main() {
             let _: () = msg_send![player, setRate: desired_rate()];
         }
     }
+    publish_now_playing(None);
 }
 
 fn pause_on_main() {
@@ -1204,6 +1437,7 @@ fn pause_on_main() {
             let _: () = msg_send![player, pause];
         }
     }
+    publish_now_playing(None);
 }
 
 /// Seeks to exactly `seconds` (skips and chapters must land where they say).
@@ -1216,6 +1450,7 @@ fn seek_on_main(seconds: f64) {
             let _: () = msg_send![player, seekToTime: cm_time(seconds), toleranceBefore: zero, toleranceAfter: zero];
         }
     }
+    publish_now_playing(Some(seconds));
 }
 
 /// Sets the wanted speed, and applies it at once if the player is going.
@@ -1231,6 +1466,7 @@ fn set_rate_on_main(rate: f64) {
             }
         }
     }
+    publish_now_playing(None);
 }
 
 fn set_volume_on_main(volume: f64, muted: bool) {
@@ -1381,4 +1617,37 @@ fn probe_on_main() -> String {
 #[tauri::command]
 pub async fn native_player_probe(app: AppHandle) -> Result<String, String> {
     on_main_thread(&app, Duration::from_millis(500), probe_on_main)
+}
+
+/// Shows the video on the lock screen and in Control Center, with its buttons.
+#[tauri::command]
+pub async fn native_player_now_playing(
+    app: AppHandle,
+    title: String,
+    artist: String,
+    artwork_url: Option<String>,
+) -> Result<(), String> {
+    let number = on_main_thread(&app, Duration::from_millis(500), move || {
+        drop(take(&ARTWORK));
+        if let Ok(mut shown) = NOW_PLAYING.lock() {
+            *shown = Some((title, artist));
+        }
+        if !COMMANDS_ADDED.swap(true, Ordering::AcqRel) {
+            add_remote_commands();
+        }
+        enable_remote_commands(true);
+        publish_now_playing(None);
+        SHOWN.fetch_add(1, Ordering::AcqRel) + 1
+    })?;
+    let Some(url) = artwork_url else {
+        return Ok(());
+    };
+    let image = tauri::async_runtime::spawn_blocking(move || load_image(&url))
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(image) = image {
+        app.run_on_main_thread(move || show_artwork(image, number))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
