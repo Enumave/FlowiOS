@@ -50,6 +50,7 @@ replace(
     "            ios_player::native_player_set_volume,\n"
     "            ios_player::native_player_set_pip,\n"
     "            ios_player::native_player_probe,\n"
+    "            ios_player::native_player_now_playing,\n"
     "            ios_player::native_player_close,\n"
     "            ios_player::native_player_status,\n",
 )
