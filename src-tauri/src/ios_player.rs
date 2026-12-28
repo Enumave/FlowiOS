@@ -758,14 +758,35 @@ fn set_pip_on_main(on: bool) -> Result<(), String> {
 // channel, picture, progress) and what the buttons do. The buttons act here, natively, so they work while iOS
 // has the page asleep; the page's player follows when it next looks (see nativeVideoFacade.ts).
 
-#[link(name = "MediaPlayer", kind = "framework")]
+// MediaPlayer is loaded and its key names looked up while the app runs. The app is linked by Xcode, which
+// does not see a `#[link]` in this library, so naming the constants directly fails there ("undefined symbols").
 unsafe extern "C" {
-    static MPMediaItemPropertyTitle: *mut AnyObject;
-    static MPMediaItemPropertyArtist: *mut AnyObject;
-    static MPMediaItemPropertyPlaybackDuration: *mut AnyObject;
-    static MPMediaItemPropertyArtwork: *mut AnyObject;
-    static MPNowPlayingInfoPropertyElapsedPlaybackTime: *mut AnyObject;
-    static MPNowPlayingInfoPropertyPlaybackRate: *mut AnyObject;
+    fn dlopen(path: *const c_char, mode: i32) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const c_char) -> *mut std::ffi::c_void;
+}
+const RTLD_NOW: i32 = 2;
+
+/// The loaded MediaPlayer framework, or null if it cannot be loaded.
+fn media_player() -> *mut std::ffi::c_void {
+    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *HANDLE.get_or_init(|| {
+        let path = c"/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer";
+        // SAFETY: a system framework by its fixed path.
+        unsafe { dlopen(path.as_ptr(), RTLD_NOW) as usize }
+    }) as *mut std::ffi::c_void
+}
+
+/// The value of one of MediaPlayer's `NSString *` constants, or nil if it is not there.
+fn media_constant(name: &CStr) -> *mut AnyObject {
+    let handle = media_player();
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: `dlsym` gives the address of the constant, which holds the string; null if there is none.
+    unsafe {
+        let address = dlsym(handle, name.as_ptr()).cast::<*mut AnyObject>();
+        if address.is_null() { std::ptr::null_mut() } else { *address }
+    }
 }
 
 /// Seconds the skip buttons move.
@@ -826,20 +847,21 @@ fn publish_now_playing(at: Option<f64>) {
     // SAFETY: main thread; the dictionary keeps what is put in it, and the centre copies the dictionary.
     unsafe {
         let info: *mut AnyObject = msg_send![class!(NSMutableDictionary), dictionary];
-        let set = |key: *mut AnyObject, value: *mut AnyObject| {
-            if !value.is_null() {
+        let set = |name: &CStr, value: *mut AnyObject| {
+            let key = media_constant(name);
+            if !key.is_null() && !value.is_null() {
                 let _: () = msg_send![info, setObject: value, forKey: key];
             }
         };
         let number = |value: f64| -> *mut AnyObject { msg_send![class!(NSNumber), numberWithDouble: value] };
-        set(MPMediaItemPropertyTitle, ns_string(&title));
-        set(MPMediaItemPropertyArtist, ns_string(&artist));
+        set(c"MPMediaItemPropertyTitle", ns_string(&title));
+        set(c"MPMediaItemPropertyArtist", ns_string(&artist));
         if duration > 0.0 {
-            set(MPMediaItemPropertyPlaybackDuration, number(duration));
+            set(c"MPMediaItemPropertyPlaybackDuration", number(duration));
         }
-        set(MPNowPlayingInfoPropertyElapsedPlaybackTime, number(at.unwrap_or(time)));
-        set(MPNowPlayingInfoPropertyPlaybackRate, number(f64::from(rate)));
-        set(MPMediaItemPropertyArtwork, ARTWORK.load(Ordering::Acquire));
+        set(c"MPNowPlayingInfoPropertyElapsedPlaybackTime", number(at.unwrap_or(time)));
+        set(c"MPNowPlayingInfoPropertyPlaybackRate", number(f64::from(rate)));
+        set(c"MPMediaItemPropertyArtwork", ARTWORK.load(Ordering::Acquire));
         let centre: *mut AnyObject = msg_send![class!(MPNowPlayingInfoCenter), defaultCenter];
         let _: () = msg_send![centre, setNowPlayingInfo: info];
     }
@@ -1627,6 +1649,10 @@ pub async fn native_player_now_playing(
     artist: String,
     artwork_url: Option<String>,
 ) -> Result<(), String> {
+    // Before any of its classes are asked for.
+    if media_player().is_null() {
+        return Err("MediaPlayer could not be loaded".to_string());
+    }
     let number = on_main_thread(&app, Duration::from_millis(500), move || {
         drop(take(&ARTWORK));
         if let Ok(mut shown) = NOW_PLAYING.lock() {
