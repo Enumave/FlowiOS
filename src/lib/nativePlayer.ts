@@ -5,6 +5,7 @@ import { usePlayerStore } from "../store/usePlayerStore";
 import { getSettingValue } from "../store/useAppSettingsStore";
 import { buildPlaylists, type NativePlaylists } from "./nativeHls";
 import { dbg, playerVideo } from "./nativePip";
+import { getPlayerEngine, onPlayerEngineChange } from "./nativePlayerSetting";
 import { pickNativeSource, type NativeSource } from "./nativeSource";
 import { attachFacade, detachFacade, isFacadePending, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
 import { SETTINGS } from "./settings/schema";
@@ -25,7 +26,7 @@ import type { StreamInfo, StreamVariant } from "../types/video";
  * The in-app mini player floats over other pages, which would hide a picture behind the web view, so there the
  * native picture goes in front of it instead, with openings where the mini player's buttons are.
  *
- * A small switch, bottom right while a video is open, turns it off and on (kept across launches).
+ * Settings, Playback chooses between this and the page's own player (nativePlayerSetting.ts).
  */
 const ON_IOS = (() => {
   try {
@@ -35,11 +36,9 @@ const ON_IOS = (() => {
   }
 })();
 
-const SWITCH_ID = "flow-native-player-switch";
 const STYLE_ID = "flow-native-player-hole";
 const HOLE_ATTR = "data-flow-native-hole";
 const COVER_ATTR = "data-flow-native-cover";
-const SETTING_KEY = "flow.nativePlayer";
 /** Frames the player may be missing from the page before the native one is closed (about 0.7 s). */
 const MISSING_FRAMES = 40;
 /** How long the native player has to load the video before the page's own player takes over again. */
@@ -64,12 +63,10 @@ type CloseReason = "reopen" | "audio-changed" | "user" | "video-changed" | "fail
 
 let active = false;
 let busy = false;
-let switchButton: HTMLButtonElement | null = null;
 let openedVideoId: string | null = null;
 /** Whether the open video was given to the native player as playlists. */
 let openedWithPlaylists = false;
 let openedAt = 0;
-let openedQuality = "";
 let openedInfo: StreamInfo | null = null;
 let openedAudioUrl: string | null = null;
 let miniCovered = false;
@@ -84,21 +81,6 @@ let avoidPlaylists = false;
 /** Videos the native player has already been tried on this launch: a failure is not retried in a loop. */
 const attempted = new Set<string>();
 
-function enabled(): boolean {
-  try {
-    return localStorage.getItem(SETTING_KEY) !== "off";
-  } catch {
-    return true;
-  }
-}
-
-function setEnabled(on: boolean) {
-  try {
-    localStorage.setItem(SETTING_KEY, on ? "on" : "off");
-  } catch {
-    // Not kept this time.
-  }
-}
 
 function playerRoot(): HTMLElement | null {
   return document.getElementById("flow-player-root");
@@ -269,7 +251,6 @@ const heldHidden = new Map<HTMLElement, [string, string]>();
 
 /** Menus, dialogs, toasts and the log sit above the player and must stay. */
 function isAbovePlayer(element: HTMLElement): boolean {
-  if (element.id === SWITCH_ID) return true;
   if (Number.parseInt(getComputedStyle(element).zIndex, 10) >= 300) return true;
   const overlay = '[role="dialog"], [role="menu"], [role="listbox"], [role="alert"], [role="status"]';
   return element.matches(overlay) || element.querySelector(overlay) !== null;
@@ -332,7 +313,7 @@ function applyHole(scanInside: boolean) {
   const boxArea = box.width * box.height;
   const found: string[] = [];
   for (const element of content.querySelectorAll<HTMLElement>("*")) {
-    if (element instanceof HTMLVideoElement || element.id === SWITCH_ID) continue;
+    if (element instanceof HTMLVideoElement) continue;
     const rect = element.getBoundingClientRect();
     if (rect.width * rect.height < boxArea * COVER_AREA) continue;
     if (element instanceof HTMLImageElement || element instanceof HTMLCanvasElement) {
@@ -359,7 +340,6 @@ function probeHole() {
   if (!frame) return;
   const stack = document
     .elementsFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2)
-    .filter((element) => element.id !== SWITCH_ID)
     .map((element) => {
       const style = getComputedStyle(element);
       const bg = alphaOf(style.backgroundColor) > 0 ? ` bg=${style.backgroundColor}` : "";
@@ -589,7 +569,6 @@ async function openNative(videoId: string): Promise<boolean> {
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
-  openedQuality = source.label;
   openedInfo = info;
   openedAudioUrl = source.audioUrl;
   miniCovered = false;
@@ -630,7 +609,7 @@ async function closeNative(reason: CloseReason) {
  * before anything has played.
  */
 async function maybeStart() {
-  if (active || busy || !enabled() || document.visibilityState !== "visible") return;
+  if (active || busy || getPlayerEngine() !== "native" || document.visibilityState !== "visible") return;
   const videoId = currentVideoId();
   if (!videoId || attempted.has(videoId)) return;
   if (!playerVideo() || !currentFrame()) return;
@@ -646,56 +625,21 @@ async function maybeStart() {
   }
 }
 
-function labelFor(): string {
-  if (!enabled()) return "Native player: off";
-  return `Native player ✓ ${openedQuality}`;
-}
-
-function ensureSwitch(): HTMLButtonElement {
-  if (switchButton?.isConnected) return switchButton;
-  const created = document.createElement("button");
-  created.id = SWITCH_ID;
-  created.type = "button";
-  Object.assign(created.style, {
-    position: "fixed",
-    right: "8px",
-    bottom: "calc(env(safe-area-inset-bottom, 0px) + 84px)",
-    zIndex: "2147483000",
-    maxWidth: "70vw",
-    padding: "6px 10px",
-    borderRadius: "14px",
-    border: "1px solid rgba(255,255,255,0.3)",
-    background: "rgba(0,0,0,0.72)",
-    color: "#fff",
-    font: "11px/1.3 -apple-system, system-ui, sans-serif",
-    display: "none",
-  } satisfies Partial<CSSStyleDeclaration>);
-  created.addEventListener("click", () => {
-    const turnOn = !enabled();
-    setEnabled(turnOn);
-    const videoId = currentVideoId();
-    if (turnOn && videoId) attempted.delete(videoId);
-    if (!turnOn && active) void closeNative("user");
-    created.textContent = labelFor();
-  });
-  document.body.appendChild(created);
-  switchButton = created;
-  return created;
-}
-
-function refresh() {
-  if (!document.body) return;
-  const shown = ensureSwitch();
-  // Only worth the screen space when it says something: it is on (tap to turn off) or it was turned off (tap
-  // to turn on). When it is on but not used for this video, there is nothing to show.
-  const worthShowing = active || !enabled();
-  shown.style.display = worthShowing && playerVideo() !== null && document.visibilityState === "visible" ? "block" : "none";
-  shown.textContent = labelFor();
-  void maybeStart();
+/** The setting was changed: act on it at once, for the video that is open. */
+function followSetting() {
+  if (getPlayerEngine() === "native") {
+    // Try again, whatever happened before.
+    attempted.clear();
+    avoidPlaylists = false;
+    void maybeStart();
+    return;
+  }
+  if (active) void closeNative("user");
+  else if (isFacadePending()) giveBack("no-source");
 }
 
 if (ON_IOS) {
-  window.setInterval(refresh, 800);
+  onPlayerEngineChange(followSetting);
   // A video opening must be picked up before it plays: look as soon as the player changes, and often.
   usePlayerStore.subscribe(() => void maybeStart());
   window.setInterval(() => void maybeStart(), 100);
