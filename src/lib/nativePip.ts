@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
+import { getPlayerEngine } from "./nativePlayerSetting";
 // TEMPORARY (see pipDebug.ts): remove this line and the file to drop the on-screen log.
 import "./pipDebug";
 // The native AVPlayer, which floats by itself when the app is left (see nativePlayer.ts).
@@ -49,9 +50,12 @@ if (ON_IOS) {
   });
 }
 
-/** True on iOS, where the PiP button belongs whether or not WebKit will accept a given video. */
+/**
+ * True on iOS with the Native player chosen: that is where the PiP button belongs, whether or not a given
+ * video will float. With the WebView player chosen there is no Picture in Picture.
+ */
 export function nativePipPlatform(): boolean {
-  return ON_IOS;
+  return ON_IOS && getPlayerEngine() === "native";
 }
 
 /** Whether this web view has WebKit's presentation-mode API at all. */
@@ -197,6 +201,7 @@ function autoPipOnLeave() {
   dbg(`LIFECYCLE willResignActive -> autoPipOnLeave native=${isNativePlayerActive()}`);
   // The native player is what floats then; asking the stand-in video as well would fight it.
   if (isNativePlayerActive()) return;
+  if (getPlayerEngine() !== "native") return;
   resigning = true;
   exitWhenActive = false;
   const video = playerVideo();
@@ -306,6 +311,7 @@ if (ON_IOS) {
   try {
     navigator.mediaSession.setActionHandler("enterpictureinpicture" as unknown as MediaSessionAction, () => {
       const video = playerVideo();
+      if (getPlayerEngine() !== "native") return;
       if (video && !video.paused && !video.ended && video.readyState >= 2) enterNativePip(video);
     });
   } catch {
