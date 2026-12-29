@@ -1510,4 +1510,36 @@ replace(
     "          onClick={(event) => event.stopPropagation()}\n",
 )
 
+# 23. Settings, Playback: the choice between the native player and the web view's (our own component,
+#     src/components/settings/NativePlayerSetting.tsx). Unlike the edits above this one does not stop the build
+#     when upstream has changed: it says SKIPPED and the row is simply missing.
+PLAYER_TAB = "src/components/settings/tabs/PlayerTab.tsx"
+
+
+def add_after(rel, anchors, addition):
+    with open(rel, encoding="utf-8") as f:
+        text = f.read()
+    for anchor in anchors:
+        if text.count(anchor) == 1:
+            with open(rel, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text.replace(anchor, anchor + addition))
+            print(f"patched {rel}")
+            return True
+    print(f"ios-ui: SKIPPED {rel}: no anchor found for the player setting")
+    return False
+
+
+if add_after(
+    PLAYER_TAB,
+    (
+        "<SettingsGroup title={getString('settings_group_playback')}>\n",
+        '<SettingsGroup title={getString("settings_group_playback")}>\n',
+    ),
+    "        <NativePlayerSetting />\n",
+):
+    with open(PLAYER_TAB, encoding="utf-8") as f:
+        tab = f.read()
+    with open(PLAYER_TAB, "w", encoding="utf-8", newline="\n") as f:
+        f.write("import { NativePlayerSetting } from '../NativePlayerSetting';\n" + tab)
+
 print("ios-ui: done")
