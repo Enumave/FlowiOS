@@ -1510,36 +1510,48 @@ replace(
     "          onClick={(event) => event.stopPropagation()}\n",
 )
 
-# 23. Settings, Playback: the choice between the native player and the web view's (our own component,
-#     src/components/settings/NativePlayerSetting.tsx). Unlike the edits above this one does not stop the build
-#     when upstream has changed: it says SKIPPED and the row is simply missing.
+# 23. Settings, Playback: the choice between the native player and the web view's. The row is written into
+#     PlayerTab itself. Unlike the edits above this one does not stop the build when upstream has changed:
+#     it says SKIPPED and the row is simply missing.
 PLAYER_TAB = "src/components/settings/tabs/PlayerTab.tsx"
+PLAYER_GROUP = (
+    "<SettingsGroup title={getString('settings_group_playback')}>\n",
+    '<SettingsGroup title={getString("settings_group_playback")}>\n',
+)
+PLAYER_ROW_IMPORTS = (
+    "import { useSyncExternalStore as useEngineStore } from 'react';\n"
+    "import { getPlayerEngine, onPlayerEngineChange, setPlayerEngine } from '../../../lib/nativeSource';\n"
+)
+PLAYER_ROW = '''
+function PlayerEngineRow() {
+  const engine = useEngineStore(onPlayerEngineChange, getPlayerEngine);
+  return (
+    <SettingItem
+      title="Video player"
+      description="Native keeps playing in Picture in Picture when you leave the app. WebView is the steadier player, without Picture in Picture."
+    >
+      <Select
+        value={engine}
+        onChange={(value) => setPlayerEngine(value === 'webview' ? 'webview' : 'native')}
+        options={[
+          { value: 'native', label: 'Native (experimental)' },
+          { value: 'webview', label: 'WebView (stable, no PiP)' },
+        ]}
+      />
+    </SettingItem>
+  );
+}
+'''
 
-
-def add_after(rel, anchors, addition):
-    with open(rel, encoding="utf-8") as f:
-        text = f.read()
-    for anchor in anchors:
-        if text.count(anchor) == 1:
-            with open(rel, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text.replace(anchor, anchor + addition))
-            print(f"patched {rel}")
-            return True
-    print(f"ios-ui: SKIPPED {rel}: no anchor found for the player setting")
-    return False
-
-
-if add_after(
-    PLAYER_TAB,
-    (
-        "<SettingsGroup title={getString('settings_group_playback')}>\n",
-        '<SettingsGroup title={getString("settings_group_playback")}>\n',
-    ),
-    "        <NativePlayerSetting />\n",
-):
-    with open(PLAYER_TAB, encoding="utf-8") as f:
-        tab = f.read()
+with open(PLAYER_TAB, encoding="utf-8") as f:
+    tab = f.read()
+group = next((anchor for anchor in PLAYER_GROUP if tab.count(anchor) == 1), None)
+if group:
+    tab = tab.replace(group, group + "        <PlayerEngineRow />\n")
     with open(PLAYER_TAB, "w", encoding="utf-8", newline="\n") as f:
-        f.write("import { NativePlayerSetting } from '../NativePlayerSetting';\n" + tab)
+        f.write(PLAYER_ROW_IMPORTS + tab + PLAYER_ROW)
+    print(f"patched {PLAYER_TAB}")
+else:
+    print(f"ios-ui: SKIPPED {PLAYER_TAB}: no anchor found for the player setting")
 
 print("ios-ui: done")
