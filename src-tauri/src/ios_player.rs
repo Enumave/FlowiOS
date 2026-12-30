@@ -1329,47 +1329,6 @@ fn open_on_main(item: *mut AnyObject, start: f64, frame: &Frame, backdrop: [f64;
     Ok(())
 }
 
-/// One line on how the player is doing, for the page to show: whether it is playing, where, and why not.
-fn status_on_main() -> String {
-    let player = PLAYER.load(Ordering::Acquire);
-    if player.is_null() {
-        return "closed".to_string();
-    }
-    // SAFETY: `player` is live while it is stored; main thread.
-    unsafe {
-        let rate: f32 = msg_send![player, rate];
-        let control: isize = msg_send![player, timeControlStatus];
-        let time: CMTime = msg_send![player, currentTime];
-        let item: *mut AnyObject = msg_send![player, currentItem];
-        let mut item_status: isize = 0;
-        let mut error = String::new();
-        if !item.is_null() {
-            item_status = msg_send![item, status];
-            let failure: *mut AnyObject = msg_send![item, error];
-            if !failure.is_null() {
-                let description: *mut AnyObject = msg_send![failure, localizedDescription];
-                error = rust_string(description);
-            }
-        }
-        let control = match control {
-            0 => "paused",
-            1 => "waiting",
-            _ => "playing",
-        };
-        let item_status = match item_status {
-            1 => "ready",
-            2 => "FAILED",
-            _ => "loading",
-        };
-        let mut line = format!("{item_status} {control} rate={rate:.1} t={:.1}s", cm_seconds(time));
-        if !error.is_empty() {
-            line.push_str(" err=");
-            line.push_str(&error);
-        }
-        line
-    }
-}
-
 /// The player's full state, or none when there is no player.
 fn state_on_main() -> Option<PlayerState> {
     if let Some((_, duration, rate)) = clock() {
@@ -1566,12 +1525,6 @@ pub async fn native_player_close(app: AppHandle) -> Result<f64, String> {
     on_main_thread(&app, Duration::from_millis(1500), close_on_main)
 }
 
-/// One line on how the native player is doing, or `closed`.
-#[tauri::command]
-pub async fn native_player_status(app: AppHandle) -> Result<String, String> {
-    on_main_thread(&app, Duration::from_millis(1500), status_on_main)
-}
-
 /// How the native player is doing in full, or none when it is closed.
 #[tauri::command]
 pub async fn native_player_state(app: AppHandle) -> Result<Option<PlayerState>, String> {
@@ -1602,43 +1555,6 @@ pub fn native_player_set_rate(app: AppHandle, rate: f64) -> Result<(), String> {
 pub fn native_player_set_volume(app: AppHandle, volume: f64, muted: bool) -> Result<(), String> {
     app.run_on_main_thread(move || set_volume_on_main(volume, muted))
         .map_err(|error| error.to_string())
-}
-
-/// What the native view looks like right now, for the log: whether it is where it should be and showing.
-fn probe_on_main() -> String {
-    let view = VIEW.load(Ordering::Acquire);
-    let layer = LAYER.load(Ordering::Acquire);
-    let web_view = WEB_VIEW.load(Ordering::Acquire);
-    if view.is_null() || layer.is_null() || web_view.is_null() {
-        return "no player".to_string();
-    }
-    // SAFETY: all three are live while stored; main thread.
-    unsafe {
-        let hidden: Bool = msg_send![view, isHidden];
-        let alpha: f64 = msg_send![view, alpha];
-        let frame: CGRect = msg_send![view, frame];
-        let window: *mut AnyObject = msg_send![view, window];
-        let ready: Bool = msg_send![layer, isReadyForDisplay];
-        let web_opaque: Bool = msg_send![web_view, isOpaque];
-        format!(
-            "view hidden={} alpha={:.1} frame={:.0}x{:.0}@{:.0},{:.0} inWindow={} readyForDisplay={} webViewOpaque={}",
-            hidden.as_bool(),
-            alpha,
-            frame.size.width,
-            frame.size.height,
-            frame.origin.x,
-            frame.origin.y,
-            !window.is_null(),
-            ready.as_bool(),
-            web_opaque.as_bool(),
-        )
-    }
-}
-
-/// What the native view looks like right now (for the log).
-#[tauri::command]
-pub async fn native_player_probe(app: AppHandle) -> Result<String, String> {
-    on_main_thread(&app, Duration::from_millis(500), probe_on_main)
 }
 
 /// Shows the video on the lock screen and in Control Center, with its buttons.
