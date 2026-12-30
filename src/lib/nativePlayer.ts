@@ -4,13 +4,12 @@ import { useUiStore } from "../store/useUiStore";
 import { usePlayerStore } from "../store/usePlayerStore";
 import { getSettingValue } from "../store/useAppSettingsStore";
 import { buildPlaylists, type NativePlaylists } from "./nativeHls";
-import { dbg, playerVideo } from "./nativePip";
-import { getPlayerEngine, onPlayerEngineChange } from "./nativePlayerSetting";
-import { pickNativeSource, type NativeSource } from "./nativeSource";
+import { playerVideo } from "./nativePip";
+import { pickNativeSource, type NativeSource, getPlayerEngine, onPlayerEngineChange } from "./nativeSource";
 import { attachFacade, detachFacade, isFacadePending, isNativePlayerReady, markNativeOpened, pendingStartTime, snapshotSettings, wantsPlayback } from "./nativeVideoFacade";
 import { SETTINGS } from "./settings/schema";
 import { resolveStreamInfo } from "./streamResolution";
-import type { StreamInfo, StreamVariant } from "../types/video";
+import type { StreamInfo } from "../types/video";
 
 /**
  * The native player (src-tauri/src/ios_player.rs). When a video opens, its picture is drawn by a native
@@ -26,7 +25,7 @@ import type { StreamInfo, StreamVariant } from "../types/video";
  * The in-app mini player floats over other pages, which would hide a picture behind the web view, so there the
  * native picture goes in front of it instead, with openings where the mini player's buttons are.
  *
- * Settings, Playback chooses between this and the page's own player (nativePlayerSetting.ts).
+ * Settings, Playback chooses between this and the page's own player (nativeSource.ts).
  */
 const ON_IOS = (() => {
   try {
@@ -73,7 +72,6 @@ let miniCovered = false;
 let lastFrameKey = "";
 let missingFrames = 0;
 let frameCount = 0;
-let lastCoverReport = "";
 /** When the native player reopens (other audio), whether it should carry on playing. */
 let reopenPlaying: boolean | null = null;
 /** Set once playlists have failed here: from then on the two files are joined, the slow way that works. */
@@ -107,13 +105,6 @@ function pickSource(info: StreamInfo): NativeSource | null {
 function isMini(): boolean {
   const { videoPlayerMode, isVideoFullscreen } = usePlayerStore.getState();
   return videoPlayerMode === "pip" && !isVideoFullscreen;
-}
-
-function describeVariants(variants: StreamVariant[]): string {
-  return variants
-    .slice(0, 6)
-    .map((variant) => `${variant.qualityLabel} ${variant.mimeType ?? "?"} audio=${variant.hasAudio}`)
-    .join(" | ");
 }
 
 function isClear(color: string): boolean {
@@ -165,11 +156,6 @@ function isCoveredByPage(): boolean {
   const rect = content.getBoundingClientRect();
   const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
   return top !== null && !frame.contains(top);
-}
-
-function describe(element: Element): string {
-  const classes = typeof element.className === "string" ? element.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
-  return `${element.tagName.toLowerCase()}${classes ? `.${classes}` : ""}`;
 }
 
 /**
@@ -311,47 +297,19 @@ function applyHole(scanInside: boolean) {
   if (!scanInside || !content) return;
   const box = content.getBoundingClientRect();
   const boxArea = box.width * box.height;
-  const found: string[] = [];
   for (const element of content.querySelectorAll<HTMLElement>("*")) {
     if (element instanceof HTMLVideoElement) continue;
     const rect = element.getBoundingClientRect();
     if (rect.width * rect.height < boxArea * COVER_AREA) continue;
     if (element instanceof HTMLImageElement || element instanceof HTMLCanvasElement) {
       element.setAttribute(COVER_ATTR, "");
-      found.push(`hide ${describe(element)}`);
       continue;
     }
     const style = getComputedStyle(element);
     if (alphaOf(style.backgroundColor) >= COVER_AREA || style.backgroundImage.includes("url(")) {
       clearBackground(element);
-      found.push(`clear ${describe(element)}`);
     }
   }
-  const report = found.join(", ");
-  if (report !== lastCoverReport) {
-    lastCoverReport = report;
-    dbg(`native hole: ${report || "nothing inside the player covers it"}`);
-  }
-}
-
-/** Writes to the log what paints over the middle of the player, and what the native view looks like. */
-function probeHole() {
-  const frame = currentFrame();
-  if (!frame) return;
-  const stack = document
-    .elementsFromPoint(frame.x + frame.width / 2, frame.y + frame.height / 2)
-    .map((element) => {
-      const style = getComputedStyle(element);
-      const bg = alphaOf(style.backgroundColor) > 0 ? ` bg=${style.backgroundColor}` : "";
-      const image = style.backgroundImage !== "none" ? " image" : "";
-      const opacity = Number(style.opacity) < 1 ? ` opacity=${style.opacity}` : "";
-      return `${describe(element)}${bg}${image}${opacity}`;
-    })
-    .slice(0, 8);
-  dbg(`native hole probe: over the player's middle, top first: ${stack.join(" > ")}`);
-  void invoke<string>("native_player_probe")
-    .then((line) => dbg(`native view: ${line}`))
-    .catch(() => {});
 }
 
 function removeHole() {
@@ -362,7 +320,6 @@ function removeHole() {
     element.removeAttribute(HOLE_ATTR);
     element.removeAttribute(COVER_ATTR);
   }
-  lastCoverReport = "";
 }
 
 /** Keeps the native picture where the page's player is, and closes it when the page's player goes. */
@@ -374,8 +331,7 @@ function track() {
     return;
   }
   if (!isNativePlayerReady() && performance.now() - openedAt > START_TIMEOUT_MS) {
-    if (openedWithPlaylists && openedVideoId && retryWithoutPlaylists(openedVideoId, "not loaded in time")) return;
-    dbg("native: did not load in time, back to the web player");
+    if (openedWithPlaylists && openedVideoId && retryWithoutPlaylists(openedVideoId)) return;
     toast("Native player did not start; using the normal player.");
     void closeNative("failed");
     return;
@@ -417,10 +373,9 @@ function toast(message: string) {
  * The native player could not play what it was given. If that was playlists, open the video again the other
  * way, without the web player playing in between. Returns false when there is nothing else to try.
  */
-function retryWithoutPlaylists(videoId: string, why: string): boolean {
+function retryWithoutPlaylists(videoId: string): boolean {
   if (avoidPlaylists) return false;
   avoidPlaylists = true;
-  dbg(`native: playlists did not play (${why}), joining the files instead`);
   attempted.delete(videoId);
   void closeNative("reopen");
   return true;
@@ -446,11 +401,9 @@ async function openNative(videoId: string): Promise<boolean> {
   const video = playerVideo();
   const firstFrame = currentFrame();
   if (!video || !firstFrame) {
-    dbg("native: the player is not on the page yet");
     attempted.delete(videoId);
     return false;
   }
-  const pressedAt = performance.now();
   const settings = snapshotSettings(video);
   const wantsToPlay = reopenPlaying ?? settings.autoplay;
   reopenPlaying = null;
@@ -462,34 +415,25 @@ async function openNative(videoId: string): Promise<boolean> {
       ...settings,
       autoplay: wantsToPlay,
       onFailed: (message) => {
-        if (openedWithPlaylists && retryWithoutPlaylists(videoId, message)) return;
-        dbg(`native: failed: ${message}`);
+        if (openedWithPlaylists && retryWithoutPlaylists(videoId)) return;
         toast(`Native player failed (${message}); using the normal player.`);
         void closeNative("failed");
       },
       onGone: () => void closeNative("gone"),
-      onNote: (note) => dbg(`native pip: ${note}`),
     },
     { pending: true },
   );
 
   let info: StreamInfo;
   let source: NativeSource | null;
-  let resolvedAt = pressedAt;
-  let indexedAt = pressedAt;
   try {
     info = await resolveStreamInfo(videoId);
-    resolvedAt = performance.now();
     if (currentVideoId() !== videoId) {
       giveBack("video-changed");
       return false;
     }
     source = pickSource(info);
     if (!source) {
-      dbg(
-        `native: no H.264 MP4 with AAC audio in the wanted language, web player stays. Streams: ${describeVariants(info.variants ?? [])}` +
-          ` | audio: ${(info.audioTracks ?? []).map((track) => `${track.languageCode ?? "?"} ${track.mimeType ?? "?"}`).join(", ") || "none"}`,
-      );
       giveBack("no-source");
       return false;
     }
@@ -499,12 +443,10 @@ async function openNative(videoId: string): Promise<boolean> {
     if (!avoidPlaylists && variant && track) {
       try {
         playlists = await buildPlaylists(variant, track);
-        if (!playlists) dbg("native: a file has no index, joining the files instead");
-      } catch (error) {
-        dbg(`native: could not read the file index (${String(error)}), joining the files instead`);
+      } catch {
+        // No index to be had: the files are joined instead.
       }
     }
-    indexedAt = performance.now();
     openedWithPlaylists = playlists !== null;
     const start = pendingStartTime();
     const frame = currentFrame() ?? firstFrame;
@@ -544,7 +486,6 @@ async function openNative(videoId: string): Promise<boolean> {
     throw error;
   }
 
-  const openedAtMs = performance.now();
   markNativeOpened();
   // The lock screen and Control Center: WebKit publishes these for its own player, not for the native one.
   const playingVideo = usePlayerStore.getState().currentVideo;
@@ -552,20 +493,7 @@ async function openNative(videoId: string): Promise<boolean> {
     title: playingVideo?.title ?? "",
     artist: playingVideo?.channelName ?? "",
     artworkUrl: playingVideo?.thumbnailUrl ?? null,
-  }).catch((error) => dbg(`native: lock screen controls not set: ${String(error)}`));
-  // How long each step took, from the video opening to the first picture moving.
-  video.addEventListener(
-    "playing",
-    () =>
-      dbg(
-        `native: timing resolve=${Math.round(resolvedAt - pressedAt)}ms index=${Math.round(indexedAt - resolvedAt)}ms ` +
-          `open=${Math.round(openedAtMs - indexedAt)}ms ` +
-          `first-play=${Math.round(performance.now() - openedAtMs)}ms total=${Math.round(performance.now() - pressedAt)}ms`,
-      ),
-    { once: true },
-  );
-  window.setTimeout(probeHole, 2000);
-  window.setTimeout(probeHole, 6000);
+  }).catch(() => {});
   active = true;
   openedVideoId = videoId;
   openedAt = performance.now();
@@ -576,7 +504,6 @@ async function openNative(videoId: string): Promise<boolean> {
   missingFrames = 0;
   frameCount = 0;
   applyHole(true);
-  dbg(`native: open (${openedWithPlaylists ? "playlists" : "joined files"}) ${source.label} playing=${wantsPlayback()} start=${startedAt.toFixed(1)}s`);
   window.requestAnimationFrame(track);
   return true;
 }
@@ -589,7 +516,6 @@ async function closeNative(reason: CloseReason) {
   openedInfo = null;
   const last = detachFacade();
   const closedAt = await invoke<number>("native_player_close").catch(() => 0);
-  dbg(`native: closed (${reason}) at ${(closedAt || last.time).toFixed(1)}s`);
   const video = playerVideo();
   // A different video has its own element state; leave it alone.
   if (!video || reason === "video-changed") return;
@@ -618,7 +544,6 @@ async function maybeStart() {
   try {
     await openNative(videoId);
   } catch (error) {
-    dbg(`native: could not start: ${String(error)}`);
     if (active) void closeNative("failed");
   } finally {
     busy = false;
