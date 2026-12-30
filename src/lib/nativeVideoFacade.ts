@@ -53,7 +53,7 @@ export type FacadeStart = {
   /** The native player is gone without being closed from here. */
   onGone: () => void;
   /** The native side has something for the log. */
-  onNote: (note: string) => void;
+  onNote?: (note: string) => void;
 };
 
 const POLL_MS = 250;
@@ -409,7 +409,7 @@ function apply(current: Facade, state: NativeState) {
   const wasReady = current.state?.ready ?? false;
   const wasFloating = current.state?.floating ?? false;
   current.state = state;
-  for (const note of state.notes) current.start.onNote(note);
+  for (const note of state.notes) current.start.onNote?.(note);
   // The event the page's player follows WebKit's own floating window by.
   if (state.floating !== wasFloating) emit(current, "webkitpresentationmodechanged");
 
