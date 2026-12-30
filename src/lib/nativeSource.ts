@@ -65,3 +65,42 @@ export function pickNativeSource(
   if (video && audio) return { url: video.localUrl, audioUrl: audio.localUrl, label: `${video.qualityLabel} + ${audio.label}` };
   return null;
 }
+
+// ---- which player ---------------------------------------------------------------------------------
+//
+// Settings, Playback chooses on iPhone and iPad (the row is added to PlayerTab by ios-ui.py):
+// "native" is the AVPlayer, which floats by itself when the app is left; "webview" is the page's own
+// `<video>`, without Picture in Picture. Kept on the device.
+
+export type PlayerEngine = "native" | "webview";
+
+const ENGINE_KEY = "flow.nativePlayer"; // "off" means webview
+const engineListeners = new Set<() => void>();
+let chosenEngine: PlayerEngine | null = null;
+
+export function getPlayerEngine(): PlayerEngine {
+  if (chosenEngine) return chosenEngine;
+  try {
+    chosenEngine = localStorage.getItem(ENGINE_KEY) === "off" ? "webview" : "native";
+  } catch {
+    chosenEngine = "native";
+  }
+  return chosenEngine;
+}
+
+export function setPlayerEngine(engine: PlayerEngine) {
+  chosenEngine = engine;
+  try {
+    localStorage.setItem(ENGINE_KEY, engine === "webview" ? "off" : "on");
+  } catch {
+    // Holds until the app is closed.
+  }
+  for (const listener of engineListeners) listener();
+}
+
+export function onPlayerEngineChange(listener: () => void): () => void {
+  engineListeners.add(listener);
+  return () => {
+    engineListeners.delete(listener);
+  };
+}
