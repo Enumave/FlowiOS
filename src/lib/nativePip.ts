@@ -1,17 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { platform } from "@tauri-apps/plugin-os";
 import { useUiStore } from "../store/useUiStore";
-import { getPlayerEngine } from "./nativePlayerSetting";
-// TEMPORARY (see pipDebug.ts): remove this line and the file to drop the on-screen log.
-import "./pipDebug";
+import { getPlayerEngine } from "./nativeSource";
 // The native AVPlayer, which floats by itself when the app is left (see nativePlayer.ts).
 import "./nativePlayer";
 import { isNativePlayerActive, isNativePlayerFloating, nativePlayerPipDiagnosis } from "./nativeVideoFacade";
-
-/** Writes to the temporary on-screen log, if it is there. */
-export function dbg(message: string) {
-  (window as unknown as { __flowPipDebug?: (text: string) => void }).__flowPipDebug?.(message);
-}
 
 /**
  * iOS's own Picture in Picture, driven through WebKit's presentation modes. The system provides the
@@ -98,7 +91,7 @@ export function nativePipDiagnosis(video: HTMLVideoElement): string {
 export type NativePipResult = { ok: true; action: "entered" | "exited" } | { ok: false; reason: string };
 
 function floatNativePlayer(on: boolean) {
-  invoke("native_player_set_pip", { on }).catch((error) => dbg(`native pip: button: ${String(error)}`));
+  invoke("native_player_set_pip", { on }).catch(() => {});
 }
 
 /**
@@ -198,22 +191,15 @@ const LEAVE_MAX_RETRIES = 3;
 const LEAVE_REASK_AT_MS = [150, 450, 900];
 
 function autoPipOnLeave() {
-  dbg(`LIFECYCLE willResignActive -> autoPipOnLeave native=${isNativePlayerActive()}`);
   // The native player is what floats then; asking the stand-in video as well would fight it.
   if (isNativePlayerActive()) return;
   if (getPlayerEngine() !== "native") return;
   resigning = true;
   exitWhenActive = false;
   const video = playerVideo();
-  dbg(
-    video
-      ? `  video paused=${video.paused} ended=${video.ended} ready=${video.readyState} mode=${(video as PresentationVideo).webkitPresentationMode}`
-      : "  no video",
-  );
   // Only for a video that is playing and showing, and not one that is already floating.
   if (!video || video.paused || video.ended || video.readyState < 2 || nativePipActive(video)) return;
   const attempt: AutoPipAttempt = { at: Date.now(), diagnosis: "", entered: false };
-  dbg("  resign path asks for PiP");
   lastAutoPipAttempt = attempt;
   leftForBackground = false;
   exitWhenActive = true;
@@ -228,20 +214,18 @@ function autoPipOnLeave() {
   leaveRetries = 0;
   const result = enterNativePip(video);
   attempt.diagnosis = result.ok ? nativePipDiagnosis(video) : result.reason;
-  dbg(`  resign result ok=${result.ok} ${result.ok ? "" : result.reason}`);
   // The window takes a moment to open; if it has not by these times and the app is still being left, ask again.
   for (const delay of LEAVE_REASK_AT_MS) {
-    window.setTimeout(() => askAgainWhileLeaving(video, `+${delay}ms`), delay);
+    window.setTimeout(() => askAgainWhileLeaving(video), delay);
   }
 }
 
 /** Asks for PiP again if the app is still being left and the window is not up. */
-function askAgainWhileLeaving(video: HTMLVideoElement, when: string) {
+function askAgainWhileLeaving(video: HTMLVideoElement) {
   if (!resigning || nativePipActive(video) || video.paused || video.ended) return;
   if (Date.now() - leaveAskedAt > LEAVE_RETRY_WINDOW_MS || leaveRetries >= LEAVE_MAX_RETRIES) return;
   leaveRetries += 1;
-  const result = enterNativePip(video);
-  dbg(`  ask again ${when} (#${leaveRetries}) ok=${result.ok} ${result.ok ? "" : result.reason} mode=${(video as PresentationVideo).webkitPresentationMode}`);
+  enterNativePip(video);
 }
 
 /**
@@ -250,7 +234,6 @@ function askAgainWhileLeaving(video: HTMLVideoElement, when: string) {
  * without having gone to the background, the window is sent back into the page.
  */
 function autoPipOnActive() {
-  dbg(`LIFECYCLE didBecomeActive exitWhenActive=${exitWhenActive} leftForBackground=${leftForBackground}`);
   resigning = false;
   const video = playerVideo();
   if (exitWhenActive && video && !leftForBackground && nativePipActive(video)) exitNativePip(video);
@@ -266,10 +249,9 @@ if (ON_IOS) {
   };
   hooks.__flowAutoPip = autoPipOnLeave;
   hooks.__flowAutoPipBackground = () => {
-    dbg("LIFECYCLE didEnterBackground");
     leftForBackground = true;
     const video = playerVideo();
-    if (video) askAgainWhileLeaving(video, "in background");
+    if (video) askAgainWhileLeaving(video);
   };
   hooks.__flowAutoPipActive = autoPipOnActive;
   // iOS takes the app away within a fraction of a second, and when that comes before the floating window has
@@ -281,8 +263,7 @@ if (ON_IOS) {
       const video = event.target;
       if (!(video instanceof HTMLVideoElement) || nativePipActive(video)) return;
       if (!resigning) return;
-      dbg("PiP fell back to inline while leaving");
-      window.setTimeout(() => askAgainWhileLeaving(video, "after fall-back"), 0);
+      window.setTimeout(() => askAgainWhileLeaving(video), 0);
     },
     true,
   );
