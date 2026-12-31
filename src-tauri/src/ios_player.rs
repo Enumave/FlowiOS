@@ -708,8 +708,39 @@ fn reattach_picture() {
     }
 }
 
-/// The app really left. A video that was playing either floats (iOS has started that by now) or carries on as
-/// sound alone.
+// The main queue's timer (libdispatch is part of the system library every app links).
+unsafe extern "C" {
+    static _dispatch_main_q: u8;
+    fn dispatch_time(when: u64, delta: i64) -> u64;
+    fn dispatch_after_f(
+        when: u64,
+        queue: *const std::ffi::c_void,
+        context: *mut std::ffi::c_void,
+        work: extern "C" fn(*mut std::ffi::c_void),
+    );
+}
+
+/// How long iOS is given to float the video before it carries on as sound alone, in nanoseconds.
+const FLOAT_GRACE_NS: i64 = 800_000_000;
+/// Counts leaves and returns, so that a timer from an earlier leave does nothing.
+static LEAVES: AtomicU64 = AtomicU64::new(0);
+
+/// Runs on the main queue a moment after the app left.
+extern "C" fn sound_only_if_not_floating(leave: *mut std::ffi::c_void) {
+    if LEAVES.load(Ordering::Acquire) != leave as u64
+        || PIP.load(Ordering::Acquire).is_null()
+        || PIP_STARTING.load(Ordering::Acquire)
+        || pip_active()
+        || !WAS_PLAYING.load(Ordering::Acquire)
+    {
+        return;
+    }
+    play_in_background();
+}
+
+/// The app really left. A video that was playing either floats or carries on as sound alone. Which one is not
+/// decided yet: iOS may start the floating window after this notice, and taking the picture off its layer
+/// before that would leave it nothing to float.
 pub(crate) fn app_did_enter_background() {
     let pip = PIP.load(Ordering::Acquire);
     if pip.is_null() {
@@ -722,12 +753,22 @@ pub(crate) fn app_did_enter_background() {
     if active || starting || !WAS_PLAYING.load(Ordering::Acquire) {
         return;
     }
-    play_in_background();
+    let leave = LEAVES.fetch_add(1, Ordering::AcqRel) + 1;
+    // SAFETY: the main queue lives as long as the app, and the context is a number, not a pointer to anything.
+    unsafe {
+        dispatch_after_f(
+            dispatch_time(0, FLOAT_GRACE_NS),
+            (&raw const _dispatch_main_q).cast(),
+            leave as *mut std::ffi::c_void,
+            sound_only_if_not_floating,
+        );
+    }
 }
 
 /// The app is back. A video that floated because the app was left goes back into its place; one floated with the
 /// page's button stays where it is.
 pub(crate) fn app_did_become_active() {
+    LEAVES.fetch_add(1, Ordering::AcqRel);
     reattach_picture();
     if LEFT.swap(false, Ordering::AcqRel) && !PIP_BY_BUTTON.load(Ordering::Acquire) {
         stop_pip();
