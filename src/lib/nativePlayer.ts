@@ -563,7 +563,56 @@ function followSetting() {
   else if (isFacadePending()) giveBack("no-source");
 }
 
+/** How long the picture may stand still, when it should be moving, before the page's player takes over. */
+const STUCK_MS = 8000;
+/** The same while the two files are still being joined, which is slow (14 s on the iPad). */
+const STUCK_JOINING_MS = 20000;
+let movedAt = 0;
+let movedFrom = -1;
+
+/**
+ * Nobody should be left with sound over a still picture at 0:00. If that happens, close the native player,
+ * carry on in the page's own, and say on screen where it stopped so that it can be fixed.
+ */
+function watchForStuck() {
+  const video = playerVideo();
+  const pending = isFacadePending();
+  if (!video || (!active && !pending) || !wantsPlayback() || document.visibilityState !== "visible") {
+    movedAt = performance.now();
+    return;
+  }
+  if (Math.abs(video.currentTime - movedFrom) > 0.25) {
+    movedFrom = video.currentTime;
+    movedAt = performance.now();
+    return;
+  }
+  if (performance.now() - movedAt < (pending && !openedWithPlaylists ? STUCK_JOINING_MS : STUCK_MS)) return;
+  movedAt = performance.now();
+  const where = `${pending ? "still opening" : "open"}, ${openedWithPlaylists ? "playlists" : "joined files"}`;
+  void invoke<Record<string, unknown> | null>("native_player_state")
+    .then((state) =>
+      state
+        ? ["ready", "playing", "waiting", "time", "error"].map((key) => `${key}=${String(state[key])}`).join(" ")
+        : "no native player",
+    )
+    .catch((error) => `no answer: ${String(error)}`)
+    .then((native) =>
+      useUiStore.getState().showToast({
+        variant: "error",
+        message: `Native player stuck (${where}); using the normal player. ${native}`,
+        durationMs: 30000,
+      }),
+    );
+  if (pending) {
+    void invoke("native_player_close").catch(() => {});
+    giveBack("failed");
+  } else {
+    void closeNative("failed");
+  }
+}
+
 if (ON_IOS) {
+  window.setInterval(watchForStuck, 1000);
   onPlayerEngineChange(followSetting);
   // A video opening must be picked up before it plays: look as soon as the player changes, and often.
   usePlayerStore.subscribe(() => void maybeStart());
